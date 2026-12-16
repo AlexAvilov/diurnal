@@ -193,7 +193,7 @@ fn tree(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mut Cont
         } else {
             let icon_area = Rect::new(left, row.y, 2, 1);
             name_x += 1;
-            if !item.icon.as_deref().is_some_and(|path|
+            if !item.icon.as_ref().is_some_and(|path|
                 pics.icon(buf, path, icon_area)
             ) {
                 let initial = item.name.chars().find(|c| c.width() == Some(1)).unwrap_or('●');
@@ -269,7 +269,7 @@ fn list(buf: &mut Buffer, main: Rect, state: &mut Reader, pics: &mut Pictures, u
                 .border_style(Style::new().fg(BLUE)).bg(ACTIVE).render(row, buf);
         }
         let mut copy = inset(row, 2, 0);
-        if let Some(path) = article.thumb.as_deref() {
+        if let Some(path) = article.thumb.as_ref() {
             let picture = Rect::new(copy.x, copy.y, width, copy.height);
             pics.paint(buf, path, Size::new(width, height), picture, 1);
             copy.x += width + 2;
@@ -295,7 +295,7 @@ fn list(buf: &mut Buffer, main: Rect, state: &mut Reader, pics: &mut Pictures, u
 
 enum Piece<'a> {
     Copy(String, Style),
-    Picture(&'a str, Size),
+    Picture(&'a crate::parse::Resource, Size),
     More,
     Gap,
 }

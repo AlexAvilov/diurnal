@@ -42,6 +42,7 @@ On launch Diurnal displays the local library and refreshes feeds that are due. I
 
 - SQLite lives in `$XDG_DATA_HOME/diurnal/diurnal.sqlite3`, normally `~/.local/share/diurnal/diurnal.sqlite3`. Articles and read marks persist. Full publisher extractions are temporary.
 - Image files live in `$XDG_CACHE_HOME/diurnal/images`, normally `~/.cache/diurnal/images`. Files expire after seven days. Visible images may contact their hosts. Use OPML from a source you trust.
+- Network safety: content from a public feed can never make Diurnal contact loopback, private or link-local addresses, including through DNS or redirects. A feed you subscribe to on your own machine or network works, but its images and articles load only from that same host. System proxy settings are ignored so that address checks stay inside the reader.
 - Direct Ghostty uses Kitty graphics. Inside tmux, Kitty graphics require a detected Ghostty or Kitty client with passthrough already enabled. Otherwise Diurnal uses colored half blocks. Below 72 columns, Tab switches between full-width panels.
 
 Run the tests from the project root with `cargo test --locked --release`. The tests use temporary databases and a loopback HTTP server.

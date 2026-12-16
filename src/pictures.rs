@@ -11,11 +11,11 @@ use ratatui_image::{
     protocol::{halfblocks::Halfblocks, kitty::Kitty},
     sliced::{SlicedImage, SlicedProtocol},
 };
-use crate::{net, parse};
+use crate::{net, parse::{self, Resource}};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
-    url: String,
+    resource: Resource,
     size: Size,
     cell: (u32, u32),
 }
@@ -62,8 +62,11 @@ fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     Ok(source.decode()?)
 }
 
-fn load(root: &Path, url: &str, id: u32) -> Result<DynamicImage> {
-    let path = root.join(parse::hash(url));
+fn load(root: &Path, resource: &Resource, id: u32) -> Result<DynamicImage> {
+    // Separate local responses from the public cache for the same URL.
+    let key = if resource.feed.local { parse::hash(&format!("local\0{}", resource.url)) }
+        else { parse::hash(&resource.url) };
+    let path = root.join(key);
     if let Ok(meta) = path.metadata()
         && meta.len() <= MAX_FILE
         && meta.modified()?.elapsed().unwrap_or_default() < LIFETIME
@@ -71,7 +74,7 @@ fn load(root: &Path, url: &str, id: u32) -> Result<DynamicImage> {
         && let Ok(img) = decode(&bytes) {
         return Ok(img);
     }
-    let bytes = net::bytes(net::get(url)?, MAX_FILE)?;
+    let bytes = net::bytes(net::get(resource)?, MAX_FILE)?;
     let image = decode(&bytes)?;
     let temp = path.with_extension(format!("{}-{id}.tmp", std::process::id()));
     if fs::write(&temp, bytes).is_ok() {
@@ -81,7 +84,7 @@ fn load(root: &Path, url: &str, id: u32) -> Result<DynamicImage> {
 }
 
 fn encode(root: &Path, req: &Request, kitty: bool, passthrough: bool) -> Result<Picture> {
-    let original = load(root, &req.key.url, req.id)?;
+    let original = load(root, &req.key.resource, req.id)?;
     let dims = (original.width(), original.height());
     let Key { size, cell, .. } = req.key;
     let w = cell.0 * u32::from(size.width);
@@ -105,11 +108,11 @@ fn encode(root: &Path, req: &Request, kitty: bool, passthrough: bool) -> Result<
 pub struct Pictures {
     kitty: bool,
     cell: (u32, u32),
-    sizes: HashMap<String, (u32, u32)>,
+    sizes: HashMap<Resource, (u32, u32)>,
     cache: VecDeque<(Key, Picture)>,
     bytes: usize,
     pending: HashSet<Key>,
-    failed: HashMap<String, Instant>,
+    failed: HashMap<Resource, Instant>,
     jobs: Sender<Request>,
     ready: Receiver<(Key, Option<Picture>)>,
     next_id: u32,
@@ -159,15 +162,15 @@ impl Pictures {
             dirty = true;
             self.pending.remove(&key);
             if let Some(pic) = result {
-                self.failed.remove(&key.url);
-                self.sizes.insert(key.url.clone(), pic.dims);
+                self.failed.remove(&key.resource);
+                self.sizes.insert(key.resource.clone(), pic.dims);
                 self.bytes += pic.bytes;
                 self.cache.push_front((key, pic));
                 while self.bytes > 64 * 1024 * 1024 || self.cache.len() > 160 {
                     self.bytes -= self.cache.pop_back().unwrap().1.bytes;
                 }
             } else {
-                self.failed.insert(key.url, Instant::now());
+                self.failed.insert(key.resource, Instant::now());
             }
         }
         dirty
@@ -189,7 +192,7 @@ impl Pictures {
         (height as f32 * self.cell.1 as f32 / self.cell.0 as f32 * 4. / 3.).round() as u16
     }
 
-    pub fn fit(&self, path: &str, width: u16, max_height: u16) -> Size {
+    pub fn fit(&self, path: &Resource, width: u16, max_height: u16) -> Size {
         if self.failed.get(path).is_some_and(|t| t.elapsed().as_secs() < 300) {
             return Size::new(width, 1);
         }
@@ -199,8 +202,8 @@ impl Pictures {
         Size::new(cols, ((cols as f32 / ratio).round() as u16).clamp(1, max_height))
     }
 
-    fn cached(&mut self, path: &str, size: Size) -> Option<&SlicedProtocol> {
-        let key = Key { url: path.into(), cell: self.cell, size };
+    fn cached(&mut self, path: &Resource, size: Size) -> Option<&SlicedProtocol> {
+        let key = Key { resource: path.clone(), cell: self.cell, size };
         if let Some(index) = self.cache.iter().position(|(k,_)| *k == key) {
             let pair = self.cache.remove(index)?;
             self.cache.push_front(pair);
@@ -215,13 +218,13 @@ impl Pictures {
         None
     }
 
-    pub fn icon(&mut self, buf: &mut Buffer, path: &str, area: Rect) -> bool {
+    pub fn icon(&mut self, buf: &mut Buffer, path: &Resource, area: Rect) -> bool {
         let Some(image) = self.cached(path, area.as_size()) else { return false };
         SlicedImage::new(image, (0, 0).into()).render(area, buf);
         true
     }
 
-    pub fn paint(&mut self, buf: &mut Buffer, path: &str, size: Size, area: Rect, y: i32) {
+    pub fn paint(&mut self, buf: &mut Buffer, path: &Resource, size: Size, area: Rect, y: i32) {
         if y >= i32::from(area.height) || y + i32::from(size.height) <= 0 { return; }
         if let Some(image) = self.cached(path, size) {
             let x = (area.width - size.width) / 2;

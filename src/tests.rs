@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::Refresh;
-use std::fs;
+use std::{fs, sync::Arc};
 use tempfile::tempdir;
 
 const RSS: &str = r#"<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"
@@ -72,6 +72,7 @@ fn nested_opml_preserves_multiple_memberships_and_read_state() -> Result<()> {
     assert_eq!(db.import(&outlines)?, 0);
     let source = db.sources(true)?.remove(0);
     let response = || Refresh {
+        local: false,
         parsed: Some(parse::feed(RSS.as_bytes(), &parse::url(&source.url).unwrap()).unwrap()),
         etag: Some("e1".into()), modified: Some("date".into()), delay: 900,
     };
@@ -104,7 +105,7 @@ fn nested_opml_preserves_multiple_memberships_and_read_state() -> Result<()> {
     reader.update(data);
     db.mark(&reader.mark(true))?;
     assert_eq!(reader.sections[0].unread, 0);
-    db.save(source.id, Refresh { parsed: None, etag: None, modified: None, delay: 900 })?;
+    db.save(source.id, Refresh { local: false, parsed: None, etag: None, modified: None, delay: 900 })?;
     assert_eq!(db.sources(true)?.iter().find(|s| s.id == source.id).unwrap().etag.as_deref(), Some("e1"));
     assert!(db.load()?.sections[3].error.is_none());
     assert!(parse::opml("<opml><body><outline xmlUrl='file:///etc'/></body></opml>").is_err());
@@ -146,9 +147,10 @@ fn readability_preserves_paragraph_and_picture_order() -> Result<()> {
         <figure><img src="two.png" width="640" height="400"></figure>
         <p>Closing. {words}</p></article></html>"#);
     let base = parse::url("https://example.org/path/story")?;
-    let parts = page::extract(&html, &base)?;
+    let origin = Arc::new(parse::FeedOrigin::new(&base, false));
+    let parts = page::extract(&html, &base, &origin)?;
     let order: Vec<_> = parts.iter().filter_map(|part| match part {
-        model::Part::Image { src } => Some(src.as_str()),
+        model::Part::Image { src } => Some(src.url.as_str()),
         model::Part::Text { text } => {
             assert!(!text.contains("bad()"));
             ["Opening line.", "Middle.", "Closing."].into_iter().find(|s| text.contains(s))
@@ -156,16 +158,27 @@ fn readability_preserves_paragraph_and_picture_order() -> Result<()> {
     }).collect();
     assert_eq!(order, ["Opening line.", "https://example.org/first.jpg",
         "Middle.", "https://example.org/path/two.png", "Closing."]);
-    assert!(page::extract("<html><body></body></html>", &base).is_err());
+    assert!(page::extract("<html><body></body></html>", &base, &origin).is_err());
+
+    let local = Arc::new(parse::FeedOrigin::new(&base, true));
+    let html = html.replace("/first.jpg", "https://other.example/first.jpg");
+    let parts = page::extract(&html, &base, &local)?;
+    let pictures: Vec<_> = parts.iter().filter_map(|part| match part {
+        model::Part::Image { src } => Some(src.url.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(pictures, ["https://example.org/path/two.png"]);
     Ok(())
 }
 
 #[test]
 fn read_more_is_clickable_and_not_a_popup() {
     let mut reader = Reader::new();
+    let url = parse::url("https://example.org/").unwrap();
+    let origin = Arc::new(parse::FeedOrigin::new(&url, false));
     reader.articles.push(model::Article {
         title: "Safe story".into(), excerpt: "Local text".into(),
-        link: Some("https://example.org/".into()), ..Default::default()
+        link: origin.resource(url.into()), ..Default::default()
     });
     reader.rows.push(0);
     reader.act(Action::Open);
@@ -186,6 +199,7 @@ fn large_feed_keeps_selection_and_read_marks_through_refresh() -> Result<()> {
     db.import(&[parse::Outline::Feed("Heavy".into(), "https://example.org/rss".into())])?;
     let feed = db.sources(true)?[0].id;
     let batch = |count| Refresh {
+        local: false,
         parsed: Some(parse::Parsed {
             entries: (1..=count).rev().map(|i| parse::Item {
                 key: format!("key-{i}"), title: format!("Article {i}"), published: Some(i),

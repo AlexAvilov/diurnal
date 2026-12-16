@@ -1,3 +1,5 @@
+use std::{net::IpAddr, sync::Arc};
+
 use anyhow::{Context, Result, ensure};
 use dom_query::{Document, NodeRef};
 use feed_rs::{model::Entry, parser};
@@ -47,21 +49,71 @@ pub fn url(value: &str) -> Result<Url> {
     Ok(url)
 }
 
-// Allow explicitly subscribed local sources to reference their own origin.
-// Never follow a publisher link to a different literal private address.
-pub fn allowed_target(base: &Url, target: &Url) -> bool {
-    if base.origin() == target.origin() { return true; }
-    let restricted = |ip: std::net::Ipv4Addr|
-        ip.is_private() || ip.is_link_local() || ip.is_loopback() || ip.is_unspecified();
+// The literal URL check and the connector's DNS filter must agree.
+pub fn restricted(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            a == 0 || (a == 100 && (64..128).contains(&b)) || ip.is_private()
+                || ip.is_loopback() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast()
+        }
+        IpAddr::V6(ip) => ip.is_unspecified() || ip.is_loopback() || ip.is_unique_local()
+            || ip.is_unicast_link_local() || ip.is_multicast() || ip.segments()[0] & 0xffc0 == 0xfec0,
+    }
+}
+
+fn public_target(target: &Url) -> bool {
     match target.host() {
-        Some(url::Host::Ipv4(ip)) => !restricted(ip),
-        Some(url::Host::Ipv6(ip)) => !(ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local()
-            || ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some_and(restricted)),
+        Some(url::Host::Ipv4(ip)) => !restricted(ip.into()),
+        Some(url::Host::Ipv6(ip)) => !restricted(ip.into()),
         Some(url::Host::Domain(name)) => {
             let name = name.trim_end_matches('.');
-            name != "localhost" && !name.ends_with(".localhost") && !name.ends_with(".local")
+            !matches!(name, "" | "localhost" | "local") && !name.ends_with(".localhost") && !name.ends_with(".local")
         }
         None => false,
+    }
+}
+
+pub fn allowed_target(base: &Url, target: &Url) -> bool {
+    base.origin() == target.origin() || (public_target(base) && public_target(target))
+}
+
+// Only a subscription can grant local access. Article URLs, redirects and
+// HTML base URLs must never become the source of that permission.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FeedOrigin {
+    origin: url::Origin,
+    pub local: bool,
+}
+
+impl FeedOrigin {
+    pub fn new(subscription: &Url, local: bool) -> Self {
+        Self { origin: subscription.origin(), local: local || !public_target(subscription) }
+    }
+
+    pub fn allows(&self, target: &Url) -> bool {
+        if self.local { self.origin == target.origin() } else { public_target(target) }
+    }
+
+    pub fn resource(self: &Arc<Self>, url: String) -> Option<Resource> {
+        let resource = Resource { url, feed: self.clone() };
+        // Older library rows can predate the current fetch policy.
+        if self.local { resource.target().ok()?; }
+        Some(resource)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Resource {
+    pub url: String,
+    pub feed: Arc<FeedOrigin>,
+}
+
+impl Resource {
+    pub fn target(&self) -> Result<Url> {
+        let target = url(&self.url)?;
+        ensure!(self.feed.allows(&target), "Blocked feed resource");
+        Ok(target)
     }
 }
 

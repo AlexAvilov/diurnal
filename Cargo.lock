@@ -486,6 +486,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "textwrap",
+ "tokio",
  "unicode-width",
  "url",
  "vte",

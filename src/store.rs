@@ -1,11 +1,11 @@
-use std::{collections::HashMap, path::Path, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::HashMap, path::Path, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
 
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
 use crate::{
     model::{Article, Section, Snapshot},
-    parse::{self, Outline, Parsed},
+    parse::{self, FeedOrigin, Outline, Parsed},
 };
 
 pub fn now() -> i64 {
@@ -31,6 +31,7 @@ pub struct Source {
 }
 
 pub struct Refresh {
+    pub local: bool,
     pub parsed: Option<Parsed>,
     pub etag: Option<String>,
     pub modified: Option<String>,
@@ -49,6 +50,9 @@ impl Store {
               id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
               icon TEXT, error TEXT, etag TEXT, modified TEXT, next_fetch INTEGER DEFAULT 0,
               retry_after INTEGER DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS local_feeds (
+              feed INTEGER PRIMARY KEY REFERENCES feeds(id) ON DELETE CASCADE
             );
             CREATE TABLE IF NOT EXISTS outlines (
               id INTEGER PRIMARY KEY, parent INTEGER NOT NULL,
@@ -115,6 +119,11 @@ impl Store {
 
     pub fn save(&self, id: i64, result: Refresh) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
+        if result.local {
+            tx.execute("INSERT OR IGNORE INTO local_feeds(feed) VALUES(?1)", [id])?;
+        } else {
+            tx.execute("DELETE FROM local_feeds WHERE feed=?1", [id])?;
+        }
         tx.execute("UPDATE feeds SET error=NULL, retry_after=0, next_fetch=?2,
             etag=CASE WHEN ?5 THEN coalesce(?3,etag) ELSE ?3 END,
             modified=CASE WHEN ?5 THEN coalesce(?4,modified) ELSE ?4 END WHERE id=?1",
@@ -154,6 +163,17 @@ impl Store {
     }
 
     pub fn load(&self) -> Result<Snapshot> {
+        // Reconstruct permissions from the subscription, never from a URL
+        // supplied in a feed body. Share one origin across all its resources.
+        let mut origins = HashMap::new();
+        let mut feeds = self.0.prepare("SELECT id,url,local_feeds.feed IS NOT NULL
+            FROM feeds LEFT JOIN local_feeds ON local_feeds.feed=feeds.id")?;
+        let mut rows = feeds.query([])?;
+        while let Some(row) = rows.next()? {
+            let url = parse::url(&row.get::<_, String>(1)?)?;
+            origins.insert(row.get::<_, i64>(0)?, Arc::new(FeedOrigin::new(&url, row.get(2)?)));
+        }
+        let resource = |id: i64, url: Option<String>| origins.get(&id)?.resource(url?);
         let mut sections = vec![Section { name: "Newsfeed".into(), ..Section::default() }];
         let mut indices = HashMap::new();
         let mut st = self.0.prepare("WITH RECURSIVE tree(id,sort) AS (
@@ -168,10 +188,12 @@ impl Store {
             let id: i64 = row.get(0)?;
             let parent = indices.get(&row.get::<_, i64>(1)?).copied();
             let feed: Option<i64> = row.get(2)?;
+            let icon = row.get(5)?;
             let depth = parent.map_or(0, |p: usize| sections[p].depth + 1);
             indices.insert(id, sections.len());
             sections.push(Section {
-                id, parent, depth, name: row.get(3)?, error: row.get(4)?, icon: row.get(5)?,
+                id, parent, depth, name: row.get(3)?, error: row.get(4)?,
+                icon: feed.and_then(|id| resource(id, icon)),
                 expanded: feed.is_none().then_some(false),
                 feeds: feed.into_iter().collect(), unread: 0,
             });
@@ -186,11 +208,15 @@ impl Store {
         let mut st = self.0.prepare("SELECT a.id,feed,f.title,a.title,author,link,thumb,lead,
             published,unread,snippet FROM articles a JOIN feeds f ON f.id=feed
             ORDER BY published DESC,a.id DESC")?;
-        let articles = st.query_map([], |r| Ok(Article {
-            id: r.get(0)?, feed: r.get(1)?, feed_title: r.get(2)?, title: r.get(3)?,
-            author: r.get(4)?, link: r.get(5)?, thumb: r.get(6)?, lead_image: r.get(7)?,
-            age: age(r.get(8)?), unread: r.get(9)?, snippet: r.get(10)?, ..Article::default()
-        }))?.collect::<rusqlite::Result<_>>()?;
+        let articles = st.query_map([], |r| {
+            let feed = r.get(1)?;
+            Ok(Article {
+                id: r.get(0)?, feed, feed_title: r.get(2)?, title: r.get(3)?,
+                author: r.get(4)?, link: resource(feed, r.get(5)?), thumb: resource(feed, r.get(6)?),
+                lead_image: resource(feed, r.get(7)?), age: age(r.get(8)?), unread: r.get(9)?,
+                snippet: r.get(10)?, ..Article::default()
+            })
+        })?.collect::<rusqlite::Result<_>>()?;
         Ok(Snapshot { sections, articles })
     }
 }

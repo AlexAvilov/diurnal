@@ -1,0 +1,168 @@
+use std::{
+    io::{BufRead, BufReader, ErrorKind, Write},
+    net::{IpAddr, SocketAddr, TcpListener},
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
+
+use super::*;
+use crate::{parse::Outline, store::Store};
+
+struct FixedDns {
+    answers: Vec<SocketAddr>,
+    calls: AtomicUsize,
+}
+
+impl FixedDns {
+    fn new(ips: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            answers: ips.iter().map(|s| SocketAddr::new(s.parse().unwrap(), 0)).collect(),
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl Resolve for FixedDns {
+    fn resolve(&self, _: Name) -> Resolving {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let answers = self.answers.clone();
+        Box::pin(async move { Ok(Box::new(answers.into_iter()) as Addrs) })
+    }
+}
+
+#[test]
+fn resolver_and_literal_filter_block_the_same_ranges() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let lookup = |ips: &[&str]| {
+        let resolver = Resolver { dns: FixedDns::new(ips), allow_local: false };
+        runtime.block_on(resolver.resolve("image.example".parse().unwrap()))
+    };
+    let base = parse::url("https://news.example/feed")?;
+    let blocked = |ip: IpAddr| {
+        let literal = format!("http://{}/image", SocketAddr::new(ip, 80));
+        assert!(parse::link(&base, &literal).is_none(), "{literal}");
+        assert!(lookup(&[&ip.to_string()]).is_err(), "{ip}");
+    };
+    for addr in [
+        "0.0.0.0", "0.255.255.255", "127.0.0.1", "127.255.0.2", "10.1.2.3",
+        "172.16.0.1", "172.31.255.255", "192.168.1.2", "169.254.1.2",
+        "100.64.0.0", "100.127.255.255", "224.0.0.1", "255.255.255.255",
+        "::", "::1", "fc00::1", "fdff::1", "fe80::1", "febf::1", "fec0::1", "feff::1", "ff02::1",
+    ] {
+        let ip = addr.parse()?;
+        blocked(ip);
+        if let IpAddr::V4(ip) = ip { blocked(ip.to_ipv6_mapped().into()); }
+    }
+    for name in ["localhost", "localhost.", "host.localhost", "thing.local."] {
+        assert!(parse::link(&base, &format!("https://{name}/")).is_none());
+    }
+    assert!(lookup(&[]).is_err());
+    let allowed = lookup(&["::1", "1.1.1.1", "100.63.255.255", "10.0.0.1", "100.128.0.0",
+        "2606:4700:4700::1111", "::ffff:127.0.0.1"]).unwrap();
+    assert_eq!(allowed.map(|a| a.ip().to_string()).collect::<Vec<_>>(),
+        ["1.1.1.1", "100.63.255.255", "100.128.0.0", "2606:4700:4700::1111"]);
+    Ok(())
+}
+
+#[test]
+fn public_feed_image_cannot_connect_to_a_loopback_dns_answer() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let base = parse::url("https://news.example/feed")?;
+    let rss = format!(r#"<rss version="2.0"><channel><title>News</title>
+        <item><guid>1</guid><title>One</title><link>https://news.example/one</link>
+        <description><![CDATA[<img src="http://images.example:{port}/photo">]]></description>
+        </item></channel></rss>"#);
+    let store = Store::open(Path::new(":memory:"))?;
+    store.import(&[Outline::Feed("Test".into(), base.to_string())])?;
+    let id = store.sources(true)?[0].id;
+    store.save(id, Refresh {
+        local: false, parsed: Some(parse::feed(rss.as_bytes(), &base)?),
+        etag: None, modified: None, delay: 900,
+    })?;
+    let snapshot = store.load()?;
+    let article = &snapshot.articles[0];
+    let dns = FixedDns::new(&["127.0.0.1"]);
+    let http = Http::new(dns.clone())?;
+    // A public-looking redirect must still pass DNS filtering at connect
+    // time. The feed's own public name may also have changed address.
+    let image = article.thumb.as_ref().unwrap();
+    let next = redirect(&image.target()?, &format!("//cdn.example:{port}/photo"), &image.feed)?;
+    let redirected = image.feed.resource(next.into()).unwrap();
+    for item in [image, &redirected, article.link.as_ref().unwrap()] {
+        let err = http.get(item).unwrap_err();
+        assert!(format!("{err:#}").contains("No permitted address"), "{err:#}");
+    }
+    assert_eq!(dns.calls.load(Ordering::Relaxed), 3);
+    listener.set_nonblocking(true)?;
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    Ok(())
+}
+
+#[test]
+fn subscribed_local_name_refreshes_and_only_its_own_origin_is_allowed() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://home.example:{}", server.local_addr()?.port());
+    let feed = format!(r#"<rss version="2.0"><channel><title>Home</title>
+        <item><guid>1</guid><title>One</title><link>https://other.example/page</link>
+        <enclosure type="image/png" url="{base}/thumb" length="3"/></item>
+        </channel></rss>"#);
+    let handle = thread::spawn(move || {
+        for (path, status, body) in [
+            ("/start", "302 Found\r\nLocation: /feed", ""),
+            ("/feed", "200 OK", feed.as_str()),
+            ("/thumb", "200 OK", "img"),
+            ("/thumb", "302 Found\r\nLocation: /next", ""),
+            ("/next", "307 Temporary Redirect\r\nLocation: //other.example/private", ""),
+        ] {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+            assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
+            for line in lines { if line.is_empty() { break; } }
+            write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let dns = FixedDns::new(&["127.0.0.1"]);
+    let http = Http::new(dns.clone())?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("reader.db");
+    let store = Store::open(&path)?;
+    store.import(&[Outline::Feed("Local".into(), format!("{base}/start"))])?;
+    let source = store.sources(true)?.remove(0);
+    let result = fetch_with(&http, &source, &mut 0)?;
+    assert!(result.local);
+    store.save(source.id, result)?;
+    drop(store);
+    let snapshot = Store::open(&path)?.load()?;
+    let article = &snapshot.articles[0];
+    assert!(article.link.is_none());
+    let thumb = article.thumb.as_ref().unwrap();
+    assert_eq!(bytes(http.get(thumb)?, 32)?, b"img");
+    let err = http.get(thumb).unwrap_err();
+    assert!(err.to_string().contains("Blocked redirect target"), "{err:#}");
+    handle.join().unwrap();
+    assert_eq!(dns.calls.load(Ordering::Relaxed), 5);
+    // The same image named by another subscription gets no local access.
+    let other = Arc::new(FeedOrigin::new(&parse::url("https://public.example/")?, false));
+    let err = http.get(&other.resource(thumb.url.clone()).unwrap()).unwrap_err();
+    assert!(format!("{err:#}").contains("No permitted address"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn redirects_never_change_the_subscription_exception() -> Result<()> {
+    let start = parse::url("https://news.example/start")?;
+    let public = FeedOrigin::new(&start, false);
+    let second = redirect(&start, "//other.example/a", &public)?;
+    assert!(redirect(&second, "https://127.0.0.1/", &public).is_err());
+    assert!(redirect(&second, "https://server.local/", &public).is_err());
+    assert!(redirect(&second, "file:///page", &public).is_err());
+    assert!(redirect(&second, "https://user@host.example/", &public).is_err());
+    let local = FeedOrigin::new(&start, true);
+    let second = redirect(&start, "/next", &local)?;
+    for target in ["http://news.example/", "//news.example:444/", "//other.example/", "//[::1]/"] {
+        assert!(redirect(&second, target, &local).is_err(), "{target}");
+    }
+    Ok(())
+}

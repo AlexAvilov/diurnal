@@ -20,6 +20,7 @@ roxmltree = "0.21"
 rusqlite = { version = "0.44", features = ["bundled"] }
 sha2 = "0.10"
 textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }
+tokio = { version = "1", features = ["net"] }
 unicode-width = "0.2"
 url = "2"
 vte = "0.15"

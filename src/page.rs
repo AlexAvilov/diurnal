@@ -1,15 +1,15 @@
 // Fetch only after Read more. An article id accompanies each reply so that
 // navigating away cannot replace a different story with a late response.
-use std::thread;
+use std::{sync::Arc, thread};
 use anyhow::{Result, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use dom_query::Document;
 use dom_smoothie::{Config, Readability};
 use url::Url;
 
-use crate::{model::Part, net, parse};
+use crate::{model::Part, net, parse::{self, FeedOrigin, Resource}};
 
-pub fn extract(html: &str, base: &Url) -> Result<Vec<Part>> {
+pub fn extract(html: &str, base: &Url, feed: &Arc<FeedOrigin>) -> Result<Vec<Part>> {
     let config = Config { max_elements_to_parse: 60_000, ..Config::default() };
     let article = Readability::new(html, Some(base.as_str()), Some(config))?.parse()?;
     let doc = Document::fragment(article.content);
@@ -42,7 +42,7 @@ pub fn extract(html: &str, base: &Url) -> Result<Vec<Part>> {
                 flush(&mut parts, &mut text);
             }
             "img" if !closing && images < 80 => {
-                if let Some(src) = parse::image_src(&node, base) {
+                if let Some(src) = parse::image_src(&node, base).and_then(|url| feed.resource(url)) {
                     flush(&mut parts, &mut text);
                     parts.push(Part::Image { src });
                     images += 1;
@@ -61,11 +61,11 @@ pub fn extract(html: &str, base: &Url) -> Result<Vec<Part>> {
     Ok(parts)
 }
 
-fn fetch(url: &str) -> Result<Vec<Part>> {
-    let response = net::get(url)?;
+fn fetch(article: &Resource) -> Result<Vec<Part>> {
+    let response = net::get(article)?;
     let base = response.url().clone();
     let bytes = net::bytes(response, 5 * 1024 * 1024)?;
-    extract(&String::from_utf8_lossy(&bytes), &base)
+    extract(&String::from_utf8_lossy(&bytes), &base, &article.feed)
 }
 
 pub enum Event {
@@ -74,14 +74,14 @@ pub enum Event {
 }
 
 pub struct Pages {
-    jobs: Sender<(i64, String)>,
+    jobs: Sender<(i64, Resource)>,
     reply: Sender<Event>,
     pub events: Receiver<Event>,
 }
 
 impl Pages {
     pub fn new() -> Self {
-        let (jobs, todo) = bounded::<(i64, String)>(2);
+        let (jobs, todo) = bounded::<(i64, Resource)>(2);
         let (reply, events) = bounded(4);
         for _ in 0..2 {
             let todo = todo.clone();
@@ -97,15 +97,15 @@ impl Pages {
         Self { jobs, reply, events }
     }
 
-    pub fn request(&self, id: i64, url: String) -> bool {
+    pub fn request(&self, id: i64, url: Resource) -> bool {
         self.jobs.try_send((id, url)).is_ok()
     }
 
-    pub fn browser(&self, id: i64, url: String) {
+    pub fn browser(&self, id: i64, url: Resource) {
         let reply = self.reply.clone();
         thread::spawn(move || {
             // Use the desktop URI handler, without a shell or command string.
-            let opened = parse::url(&url).is_ok_and(|link|
+            let opened = url.target().is_ok_and(|link|
                 gio::AppInfo::launch_default_for_uri(link.as_str(), None::<&gio::AppLaunchContext>).is_ok()
             );
             let _ = reply.send(Event::Browser(id, opened));

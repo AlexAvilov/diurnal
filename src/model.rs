@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use crate::parse::Resource;
 
 #[derive(Default)]
 pub struct Article {
@@ -10,9 +11,9 @@ pub struct Article {
     pub age: String,
     pub unread: bool,
     pub snippet: String,
-    pub thumb: Option<String>,
-    pub lead_image: Option<String>,
-    pub link: Option<String>,
+    pub thumb: Option<Resource>,
+    pub lead_image: Option<Resource>,
+    pub link: Option<Resource>,
     pub excerpt: String,
     pub full: Vec<Part>,
 }
@@ -20,7 +21,7 @@ pub struct Article {
 #[derive(Debug, PartialEq)]
 pub enum Part {
     Text { text: String },
-    Image { src: String },
+    Image { src: Resource },
 }
 
 #[derive(Default)]
@@ -29,7 +30,7 @@ pub struct Section {
     pub name: String,
     pub unread: usize,
     pub error: Option<String>,
-    pub icon: Option<String>,
+    pub icon: Option<Resource>,
     pub parent: Option<usize>,
     pub depth: u16,
     pub expanded: Option<bool>,
