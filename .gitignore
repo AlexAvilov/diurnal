@@ -1,0 +1,13 @@
+/target/
+
+# agent coordination (local only)
+/.agentchute/
+/.agents/
+/.claude/
+/.codex/
+/AGENTCHUTE.md
+/AGENTS.md
+/CLAUDE.md
+/CODEX.md
+/GEMINI.md
+/GROK.md

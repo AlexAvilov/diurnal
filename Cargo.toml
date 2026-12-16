@@ -1,0 +1,34 @@
+[package]
+name = "diurnal"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+dom_query = "0.30"
+dom_smoothie = "0.20"
+feed-rs = "3.1"
+gio = "0.22"
+httpdate = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "ico"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls", "gzip", "charset"] }
+roxmltree = "0.21"
+rusqlite = { version = "0.44", features = ["bundled"] }
+sha2 = "0.10"
+textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }
+unicode-width = "0.2"
+url = "2"
+vte = "0.15"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true
