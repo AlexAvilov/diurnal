@@ -48,7 +48,11 @@ fn resolver_and_literal_filter_block_the_same_ranges() -> Result<()> {
         "0.0.0.0", "0.255.255.255", "127.0.0.1", "127.255.0.2", "10.1.2.3",
         "172.16.0.1", "172.31.255.255", "192.168.1.2", "169.254.1.2",
         "100.64.0.0", "100.127.255.255", "224.0.0.1", "255.255.255.255",
+        "192.0.0.9", "192.0.2.1", "198.18.0.1", "198.19.255.255", "198.51.100.7",
+        "203.0.113.1", "240.0.0.1", "254.255.255.255",
         "::", "::1", "fc00::1", "fdff::1", "fe80::1", "febf::1", "fec0::1", "feff::1", "ff02::1",
+        "2001:db8::1", "100::1", "::192.168.1.2", "64:ff9b::10.0.0.1",
+        "64:ff9b:1:1234::1", "2002:7f00:1::5", "2001:0:808:808:0:fffe:3f57:fefe",
     ] {
         let ip = addr.parse()?;
         blocked(ip);
@@ -58,6 +62,15 @@ fn resolver_and_literal_filter_block_the_same_ranges() -> Result<()> {
         assert!(parse::link(&base, &format!("https://{name}/")).is_none());
     }
     assert!(lookup(&[]).is_err());
+    for addr in [
+        "2001:4860:4860::8888", "::8.8.8.8", "64:ff9b::8.8.8.8",
+        "2002:808:808::1", "2001:0:101:101:0:fffe:f7f7:f7f7",
+    ] {
+        let ip: IpAddr = addr.parse()?;
+        let literal = format!("http://{}/image", SocketAddr::new(ip, 80));
+        assert!(parse::link(&base, &literal).is_some(), "{literal}");
+        assert_eq!(lookup(&[addr]).unwrap().next().unwrap().ip(), ip);
+    }
     let allowed = lookup(&["::1", "1.1.1.1", "100.63.255.255", "10.0.0.1", "100.128.0.0",
         "2606:4700:4700::1111", "::ffff:127.0.0.1"]).unwrap();
     assert_eq!(allowed.map(|a| a.ip().to_string()).collect::<Vec<_>>(),

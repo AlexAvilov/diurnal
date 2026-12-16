@@ -1,4 +1,4 @@
-use std::{net::IpAddr, sync::Arc};
+use std::{net::{IpAddr, Ipv4Addr}, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use dom_query::{Document, NodeRef};
@@ -49,16 +49,33 @@ pub fn url(value: &str) -> Result<Url> {
     Ok(url)
 }
 
+fn restricted_v4(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_multicast()
+        || ip.is_documentation() || matches!(ip.octets(),
+            [0, ..] | [100, 64..=127, ..] | [192, 0, 0, _] | [198, 18..=19, ..] | [240..=255, ..])
+}
+
 // The literal URL check and the connector's DNS filter must agree.
 pub fn restricted(ip: IpAddr) -> bool {
     match ip.to_canonical() {
-        IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
-            a == 0 || (a == 100 && (64..128).contains(&b)) || ip.is_private()
-                || ip.is_loopback() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast()
+        IpAddr::V4(ip) => restricted_v4(ip),
+        IpAddr::V6(ip) => {
+            if ip.is_unspecified() || ip.is_loopback() || ip.is_unique_local()
+                || ip.is_unicast_link_local() || ip.is_multicast() {
+                return true;
+            }
+            let (high, low) = match ip.segments() {
+                [0xfec0..=0xfeff, ..] | [0x2001, 0xdb8, ..] | [0x100, 0, 0, 0, ..] => return true,
+                // RFC 8215 allows multiple translation layouts within this local-use /48.
+                [0x64, 0xff9b, 1, ..] => return true,
+                [0, 0, 0, 0, 0, 0, hi, lo] => (hi, lo),          // IPv4-compatible
+                [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => (hi, lo), // NAT64 well-known /96
+                [0x2002, hi, lo, ..] => (hi, lo),               // 6to4
+                [0x2001, 0, .., hi, lo] => (!hi, !lo),          // Teredo client
+                _ => return false,
+            };
+            restricted_v4(Ipv4Addr::from_bits((u32::from(high) << 16) | u32::from(low)))
         }
-        IpAddr::V6(ip) => ip.is_unspecified() || ip.is_loopback() || ip.is_unique_local()
-            || ip.is_unicast_link_local() || ip.is_multicast() || ip.segments()[0] & 0xffc0 == 0xfec0,
     }
 }
 
