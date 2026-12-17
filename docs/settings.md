@@ -1,0 +1,61 @@
+# Settings and storage
+
+Diurnal creates [config.toml](../config.example.toml) on the first interactive launch. It lives in `~/.config/diurnal/` by default. Edit it and restart the reader. All settings are optional.
+
+```toml
+unread_only = false
+preview_lines = 10
+images = true
+```
+
+- `unread_only` starts the reader with the unread filter enabled when set to `true`. Press **u** to switch while reading.
+- Set `images = false` to read without pictures, feed icons or image requests.
+- `preview_lines` reserves room for this many lines of feed text when sizing the lead image. Choose a positive number. In a short window the image may move below the text. Scroll to see the entire saved story.
+
+Use `diurnal -c ~/reading.toml` or `diurnal --config ~/reading.toml` to load another file. It must already exist. Your feeds, sidebar order and read state stay in the same library.
+
+## Images and layout
+
+Diurnal uses **Kitty graphics** in iTerm2, Ghostty, Kitty and Rex, and **Sixel** in foot and Sixel-enabled XTerm. Press **F2** to see the mode. At 55 columns or wider it also shows draw time.
+
+Diurnal recognizes Ghostty, Kitty and Rex immediately. In other direct terminals it checks once at startup, waiting up to 100 ms. It prefers Kitty graphics with Unicode placeholders, then Sixel with a known cell size. Otherwise it uses colored half blocks.
+
+We tested both protocols in iTerm2 3.7.10. To try Sixel there, set `image_protocol = "sixel"` in `config.toml` and restart Diurnal. Other choices are `"kitty"` and `"halfblocks"`. Remove the line to restore automatic detection.
+
+Inside tmux, Kitty graphics require passthrough already enabled and either a recognized client or an explicit `image_protocol = "kitty"` setting. Diurnal leaves tmux settings alone. Sixel is disabled inside tmux and GNU Screen.
+
+Below 72 columns, **Tab** switches between full-width panels. The minimum window size is 34 columns by 12 rows.
+
+## Refresh
+
+You can open the same library in two windows or run a separate refresh. Each window keeps its own view and may show older read marks until it reloads the library. If another window trims an old story, opening it returns you to the updated list.
+
+Diurnal opens your saved library immediately, then refreshes feeds that are due. Each minute it checks whether another refresh is due, normally allowing at least 15 minutes between requests. Diurnal uses ETag and Last-Modified when available. It caps publisher cache intervals, feed TTL and Retry-After at 24 hours.
+
+Press **r** to request a refresh. Run `diurnal --refresh-only` to refresh once and exit. You can combine it with `--add` or `--import`. Both manual options check feeds before the next scheduled refresh but still honor Retry-After. The refresh summary shows how many feeds are on hold and when the first can retry. Select a feed marked in red to see its error.
+
+Diurnal rejects a refresh with more than 5,000 entries or one that would leave a feed with more than 10,000 unread stories. It preserves your saved stories and reports the error on the feed. For an unread backlog, mark some stories read and press **r** to try again.
+
+## Local files
+
+| File | Default location | Base directory override |
+| --- | --- | --- |
+| Settings | `~/.config/diurnal/config.toml` | `XDG_CONFIG_HOME` |
+| SQLite library | `~/.local/share/diurnal/diurnal.sqlite3` | `XDG_DATA_HOME` |
+| Image cache | `~/.cache/diurnal/images/` | `XDG_CACHE_HOME` |
+
+Use absolute paths for the XDG variables. Diurnal restricts the database and SQLite side files to the owner. Use regular files for them. To relocate the library, point `XDG_DATA_HOME` at the new location or link the parent directory.
+
+On normal exit Diurnal keeps every unread story and the 500 most recent read stories per feed. For older read stories it keeps the feed and a hashed article ID so repeated entries stay read. Diurnal loads headline details near the selection. Full articles fetched with **Read more** are temporary. It keeps up to 2 MiB of recent article text and always keeps the current story open.
+
+Images expire after seven days. When the cache exceeds 256 MiB, Diurnal removes the oldest images first.
+
+## Network and privacy
+
+Diurnal contacts feed publishers during refresh and can load pictures from third-party hosts as you browse. **Read more** contacts the publisher when you request the article. The reader connects directly, ignoring system proxy settings.
+
+Only import OPML files you trust. Diurnal skips local addresses in OPML. Public subscriptions, articles and images cannot switch to private addresses through DNS or redirects. Diurnal blocks redirects from HTTPS to HTTP and skips insecure HTTP links and images from HTTPS feeds.
+
+To subscribe to a local feed, use **a** or `--add` with a local IP address, `localhost` or a `.local` name. For a private server with an ordinary DNS name, use `diurnal --add-local https://news.example.org/feed`. This grants that subscription local access. If an earlier build inferred local access for an ordinary hostname from DNS, add that URL again with `--add-local` to confirm it. OPML exports contain URLs only and cannot grant this permission. Local feeds can only load articles and pictures from the same scheme, host and port.
+
+[Reader guide](guide.md) · [Back to Diurnal](../README.md)

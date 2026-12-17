@@ -1,4 +1,6 @@
 /target/
+/.muse/
+/REVIEW.md
 
 # agent coordination (local only)
 /.agentchute/

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head><title>Diurnal starter feeds</title></head>
+  <body>
+    <outline type="rss" text="BBC World" xmlUrl="https://feeds.bbci.co.uk/news/world/rss.xml"/>
+    <outline text="Technology">
+      <outline type="rss" text="Ars Technica" xmlUrl="https://feeds.arstechnica.com/arstechnica/index"/>
+      <outline type="rss" text="Hackaday" xmlUrl="https://hackaday.com/feed/"/>
+    </outline>
+    <outline text="Science &amp; Space">
+      <outline type="rss" text="NASA" xmlUrl="https://www.nasa.gov/feed/"/>
+      <outline type="rss" text="NASA Images" xmlUrl="https://www.nasa.gov/feeds/iotd-feed/"/>
+    </outline>
+  </body>
+</opml>

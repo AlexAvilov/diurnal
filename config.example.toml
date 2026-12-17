@@ -1,0 +1,13 @@
+# Start with only unread stories. Press u to switch while reading.
+unread_only = false
+
+# Leave room for this many lines of feed text above the fold when possible.
+# Longer stories are always available by scrolling.
+preview_lines = 10
+
+# Set to false to skip image requests, including feed icons.
+images = true
+
+# Diurnal detects terminal graphics at startup. Uncomment to override.
+# Choices are "kitty", "sixel" and "halfblocks".
+# image_protocol = "sixel"

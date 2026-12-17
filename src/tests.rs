@@ -19,13 +19,29 @@ const RSS: &str = r#"<rss version="2.0" xmlns:media="http://search.yahoo.com/mrs
 
 #[test]
 fn rss_media_enclosure_and_inline_image() {
-    let parsed = parse::feed(RSS.as_bytes(), &parse::url("https://example.org/feed").unwrap()).unwrap();
+    let parsed = parse::feed(
+        RSS.as_bytes(),
+        &parse::url("https://example.org/feed").unwrap(),
+    )
+    .unwrap();
     let items = &parsed.entries;
-    assert_eq!(items[0].thumb.as_deref(), Some("https://example.org/mini.jpg"));
-    assert_eq!(items[0].lead.as_deref(), Some("https://example.org/hero.jpg"));
+    assert_eq!(
+        items[0].thumb.as_deref(),
+        Some("https://example.org/mini.jpg")
+    );
+    assert_eq!(
+        items[0].lead.as_deref(),
+        Some("https://example.org/hero.jpg")
+    );
     assert_eq!(items[0].excerpt, "Body & more");
-    assert_eq!(items[1].thumb.as_deref(), Some("https://example.org/photo.png"));
-    assert_eq!(items[2].thumb.as_deref(), Some("https://example.org/actual.jpg"));
+    assert_eq!(
+        items[1].thumb.as_deref(),
+        Some("https://example.org/photo.png")
+    );
+    assert_eq!(
+        items[2].thumb.as_deref(),
+        Some("https://example.org/actual.jpg")
+    );
 }
 
 #[test]
@@ -48,10 +64,18 @@ fn atom_and_json() {
 #[test]
 fn control_sequences_and_unsafe_links_are_rejected() {
     assert_eq!(parse::clean("hi\x1b[31m!\x1b[0m\n\tworld\x07"), "hi! world");
-    assert_eq!(parse::clean("a\x1b]52;c;GVzdA==\x07b\x1bPqstuff\x1b\\c\u{202e}"), "abc");
+    assert_eq!(
+        parse::clean("a\x1b]52;c;GVzdA==\x07b\x1bPqstuff\x1b\\c\u{202e}"),
+        "abc"
+    );
     assert!(!parse::clean("\0\u{9b}31m").chars().any(char::is_control));
-    for url in ["file:///tmp/private", "data:text/plain,x", "javascript:alert(1)",
-                "https://user:pass@foo.test", "https://example.org/\x1b"] {
+    for url in [
+        "file:///tmp/private",
+        "data:text/plain,x",
+        "javascript:alert(1)",
+        "https://user:pass@foo.test",
+        "https://example.org/\x1b",
+    ] {
         assert!(parse::url(url).is_err());
     }
 }
@@ -67,25 +91,26 @@ fn nested_opml_preserves_multiple_memberships_and_read_state() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("test.db");
     let db = Store::open(&path)?;
-    let outlines = parse::opml(OPML)?;
+    let outlines = parse::opml(OPML)?.outlines;
     assert_eq!(db.import(&outlines)?, 2);
     assert_eq!(db.import(&outlines)?, 0);
     let source = db.sources(true)?.remove(0);
     let response = || Refresh {
-        local: false,
         parsed: Some(parse::feed(RSS.as_bytes(), &parse::url(&source.url).unwrap()).unwrap()),
-        etag: Some("e1".into()), modified: Some("date".into()), delay: 900,
+        etag: Some("e1".into()),
+        modified: Some("date".into()),
+        delay: 900,
     };
     db.save(source.id, response())?;
     let mut reader = Reader::new();
     reader.update(db.load()?);
     assert_eq!(reader.sections[2].name, "Tech & Design");
     assert_eq!(reader.sections[3].depth, 2);
-    assert_eq!(reader.visible(), [0,1,4,6]);
+    assert_eq!(reader.visible(), [0, 1, 4, 6]);
     assert_eq!(reader.sections[0].unread, 3);
     reader.act(Action::Section(1));
     reader.act(Action::Section(2));
-    assert_eq!(reader.visible(), [0,1,2,3,4,6]);
+    assert_eq!(reader.visible(), [0, 1, 2, 3, 4, 6]);
     reader.act(Action::Section(3));
     reader.act(Action::ToggleUnread);
     reader.act(Action::Open);
@@ -105,8 +130,24 @@ fn nested_opml_preserves_multiple_memberships_and_read_state() -> Result<()> {
     reader.update(data);
     db.mark(&reader.mark(true))?;
     assert_eq!(reader.sections[0].unread, 0);
-    db.save(source.id, Refresh { local: false, parsed: None, etag: None, modified: None, delay: 900 })?;
-    assert_eq!(db.sources(true)?.iter().find(|s| s.id == source.id).unwrap().etag.as_deref(), Some("e1"));
+    db.save(
+        source.id,
+        Refresh {
+            parsed: None,
+            etag: None,
+            modified: None,
+            delay: 900,
+        },
+    )?;
+    assert_eq!(
+        db.sources(true)?
+            .iter()
+            .find(|s| s.id == source.id)
+            .unwrap()
+            .etag
+            .as_deref(),
+        Some("e1")
+    );
     assert!(db.load()?.sections[3].error.is_none());
     assert!(parse::opml("<opml><body><outline xmlUrl='file:///etc'/></body></opml>").is_err());
     Ok(())
@@ -117,21 +158,37 @@ fn sends_validators_and_accepts_not_modified() -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
     let server = std::net::TcpListener::bind("127.0.0.1:0")?;
     let source = store::Source {
-        id: 1, url: format!("http://{}/feed", server.local_addr()?),
-        etag: Some("\"v1\"".into()), modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".into()),
+        local: true,
+        id: 1,
+        url: format!("http://{}/feed", server.local_addr()?),
+        etag: Some("\"v1\"".into()),
+        modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".into()),
     };
     let thread = thread::spawn(move || {
         let (mut stream, _) = server.accept().unwrap();
-        let headers: Vec<_> = BufReader::new(&stream).lines().map(|l| l.unwrap().to_lowercase())
-            .take_while(|l| !l.is_empty()).collect();
-        stream.write_all(b"HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=3600\r\n\r\n").unwrap();
+        let headers: Vec<_> = BufReader::new(&stream)
+            .lines()
+            .map(|l| l.unwrap().to_lowercase())
+            .take_while(|l| !l.is_empty())
+            .collect();
+        stream
+            .write_all(b"HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=3600\r\n\r\n")
+            .unwrap();
         headers
     });
     let result = net::fetch(&source, &mut 0)?;
     let headers = thread.join().unwrap();
-    assert!(headers.iter().any(|s| s.starts_with("user-agent: diurnal/")));
+    assert!(
+        headers
+            .iter()
+            .any(|s| s.starts_with("user-agent: diurnal/"))
+    );
     assert!(headers.contains(&"if-none-match: \"v1\"".to_string()));
-    assert!(headers.iter().any(|s| s.starts_with("if-modified-since: wed,")));
+    assert!(
+        headers
+            .iter()
+            .any(|s| s.starts_with("if-modified-since: wed,"))
+    );
     assert!(result.parsed.is_none());
     assert_eq!(result.delay, 3600);
     Ok(())
@@ -139,34 +196,53 @@ fn sends_validators_and_accepts_not_modified() -> Result<()> {
 
 #[test]
 fn readability_preserves_paragraph_and_picture_order() -> Result<()> {
-    let words = "This is a fairly ordinary sentence, with enough content to make a paragraph. ".repeat(5);
-    let html = format!(r#"<html><title>Test</title><article><h1>Test</h1>
+    let words =
+        "This is a fairly ordinary sentence, with enough content to make a paragraph. ".repeat(5);
+    let html = format!(
+        r#"<html><title>Test</title><article><h1>Test</h1>
         <p>Opening <strong>line</strong>. {words}</p>
         <img src="/first.jpg" width="640" height="400">
         <p>Middle. {words}</p><script>bad()</script>
         <figure><img src="two.png" width="640" height="400"></figure>
-        <p>Closing. {words}</p></article></html>"#);
+        <p>Closing. {words}</p></article></html>"#
+    );
     let base = parse::url("https://example.org/path/story")?;
     let origin = Arc::new(parse::FeedOrigin::new(&base, false));
     let parts = page::extract(&html, &base, &origin)?;
-    let order: Vec<_> = parts.iter().filter_map(|part| match part {
-        model::Part::Image { src } => Some(src.url.as_str()),
-        model::Part::Text { text } => {
-            assert!(!text.contains("bad()"));
-            ["Opening line.", "Middle.", "Closing."].into_iter().find(|s| text.contains(s))
-        }
-    }).collect();
-    assert_eq!(order, ["Opening line.", "https://example.org/first.jpg",
-        "Middle.", "https://example.org/path/two.png", "Closing."]);
+    let order: Vec<_> = parts
+        .iter()
+        .filter_map(|part| match part {
+            model::Part::Image { src } => Some(src.url.as_str()),
+            model::Part::Text { text } => {
+                assert!(!text.contains("bad()"));
+                ["Opening line.", "Middle.", "Closing."]
+                    .into_iter()
+                    .find(|s| text.contains(s))
+            }
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "Opening line.",
+            "https://example.org/first.jpg",
+            "Middle.",
+            "https://example.org/path/two.png",
+            "Closing."
+        ]
+    );
     assert!(page::extract("<html><body></body></html>", &base, &origin).is_err());
 
     let local = Arc::new(parse::FeedOrigin::new(&base, true));
     let html = html.replace("/first.jpg", "https://other.example/first.jpg");
     let parts = page::extract(&html, &base, &local)?;
-    let pictures: Vec<_> = parts.iter().filter_map(|part| match part {
-        model::Part::Image { src } => Some(src.url.as_str()),
-        _ => None,
-    }).collect();
+    let pictures: Vec<_> = parts
+        .iter()
+        .filter_map(|part| match part {
+            model::Part::Image { src } => Some(src.url.as_str()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(pictures, ["https://example.org/path/two.png"]);
     Ok(())
 }
@@ -177,49 +253,129 @@ fn read_more_is_clickable_and_not_a_popup() {
     let url = parse::url("https://example.org/").unwrap();
     let origin = Arc::new(parse::FeedOrigin::new(&url, false));
     reader.articles.push(model::Article {
-        title: "Safe story".into(), excerpt: "Local text".into(),
-        link: origin.resource(url.into()), ..Default::default()
+        details: Some(Box::new(model::Details {
+            title: "Safe story".into(),
+            excerpt: "Local text".into(),
+            link: origin.resource(url.into()),
+            ..Default::default()
+        })),
+        ..Default::default()
     });
     reader.rows.push(0);
     reader.act(Action::Open);
-    let mut pics = Pictures::new(PathBuf::new());
+    let mut pics = Pictures::new(PathBuf::new(), Default::default());
     let mut controls = Controls::default();
-    let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0,0,80,24));
+    let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, 24));
     ui::render(&mut buf, &mut reader, &mut pics, &mut controls);
-    let (rect,_) = controls.hits.iter().find(|(_,a)| matches!(a, Action::More)).unwrap();
-    assert_eq!(buf[(rect.x+1,rect.y)].symbol(), "R");
+    let (rect, _) = controls
+        .hits
+        .iter()
+        .find(|(_, a)| matches!(a, Action::More))
+        .unwrap();
+    assert_eq!(buf[(rect.x + 1, rect.y)].symbol(), "R");
     assert_eq!(controls.sidebar.width, 0);
     reader.act(Action::Back);
     assert!(reader.view == View::List);
 }
 
 #[test]
+fn revisiting_a_story_starts_with_the_preview_even_if_full_text_is_cached() -> Result<()> {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let mut data = headlines(4);
+    let url = parse::url("https://example.org/story")?;
+    let origin = Arc::new(parse::FeedOrigin::new(&url, false));
+    let article = data.articles[0].details.as_mut().unwrap();
+    article.link = origin.resource(url.into());
+    article.excerpt = "Spacecraft preview".into();
+    article.full = vec![model::Part::Text {
+        text: "Full text".into(),
+    }];
+    data.articles[0].unread = false;
+
+    let mut reader = Reader::new();
+    reader.update(data);
+    let mut pics = Pictures::new(PathBuf::new(), Default::default());
+    let mut ui = Controls::default();
+    let mut render = |reader: &mut Reader| {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        ui::render(&mut buf, reader, &mut pics, &mut ui);
+        let screen: String = buf.content.iter().map(|c| c.symbol()).collect();
+        let more = ui.hits.iter().any(|(_, a)| matches!(a, Action::More));
+        (screen, more)
+    };
+    reader.act(Action::Open);
+    for navigation in [
+        [Action::Back, Action::Open],
+        [Action::Back, Action::Row(0)],
+        [Action::Story(1), Action::Story(-1)],
+    ] {
+        reader.show_full();
+        let (text, more) = render(&mut reader);
+        assert!(text.contains("Full text") && !more);
+        reader.act(Action::Step(5));
+        for action in navigation {
+            reader.act(action);
+        }
+        assert_eq!(reader.full_top, 0);
+        assert_eq!(reader.article_mode, ArticleMode::Preview);
+        let (text, more) = render(&mut reader);
+        assert!(text.contains("Spacecraft preview") && !text.contains("Full text") && more);
+        let article = reader.current().unwrap();
+        assert!(!article.unread && !article.details.as_ref().unwrap().full.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn large_feed_keeps_selection_and_read_marks_through_refresh() -> Result<()> {
     let db = Store::open(std::path::Path::new(":memory:"))?;
-    db.import(&[parse::Outline::Feed("Heavy".into(), "https://example.org/rss".into())])?;
+    db.import(&[parse::Outline::Feed(
+        "Heavy".into(),
+        "https://example.org/rss".into(),
+    )])?;
     let feed = db.sources(true)?[0].id;
     let batch = |count| Refresh {
-        local: false,
         parsed: Some(parse::Parsed {
-            entries: (1..=count).rev().map(|i| parse::Item {
-                key: format!("key-{i}"), title: format!("Article {i}"), published: Some(i),
-                excerpt: "Display the first lines immediately. ".repeat(40),
-                ..Default::default()
-            }).collect(),
+            entries: (1..=count)
+                .rev()
+                .map(|i| parse::Item {
+                    key: format!("key-{i}"),
+                    title: format!("Article {i}"),
+                    published: Some(i),
+                    excerpt: "Display the first lines immediately. ".repeat(40),
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         }),
-        etag: None, modified: None, delay: 900,
+        etag: None,
+        modified: None,
+        delay: 900,
     };
     db.save(feed, batch(1500))?;
     let mut state = Reader::new();
     state.update(db.load()?);
     assert_eq!(state.sections[0].unread, 1500);
     assert_eq!(state.sections[1].unread, 1500);
-    assert!(state.articles.iter().all(|a| a.excerpt.is_empty() && a.snippet.len() <= 420));
+    assert!(state.articles.iter().all(|a| a.details.is_none()));
+    state.prepare_page(&db, 32)?;
+    let first = state.articles[0].details.as_ref().unwrap();
+    assert!(first.excerpt.is_empty() && first.snippet.len() <= 420);
     state.act(Action::Step(1000));
+    state.prepare_page(&db, 32)?;
+    assert!(state.articles[0].details.is_none());
+    assert!(state.current().unwrap().details.is_some());
+    assert!(
+        state
+            .articles
+            .iter()
+            .filter(|a| a.details.is_some())
+            .count()
+            < 50
+    );
     state.act(Action::Open);
     let id = state.current().unwrap().id;
-    assert!(db.excerpt(id)?.len() > 420);
+    assert!(db.excerpt(id)?.unwrap().len() > 420);
     db.save(feed, batch(1501))?;
     state.update(db.load()?);
     assert_eq!(state.current().unwrap().id, id);
@@ -234,28 +390,51 @@ fn large_feed_keeps_selection_and_read_marks_through_refresh() -> Result<()> {
 #[test]
 fn resize_empty_tree_and_article_views() -> Result<()> {
     use ratatui::{buffer::Buffer, layout::Rect};
-    let mut pics = Pictures::new(PathBuf::new());
+    let mut pics = Pictures::new(PathBuf::new(), Default::default());
     let mut controls = Controls::default();
     let mut state = Reader::new();
     let db = Store::open(std::path::Path::new(":memory:"))?;
-    db.import(&parse::opml(OPML)?)?;
+    db.import(&parse::opml(OPML)?.outlines)?;
     let mut data = db.load()?;
     data.sections[1].error = Some("HTTP 503".into());
     data.articles.push(model::Article {
-        feed: 1, id: 1, unread: true, title: "宽字符 · words ".repeat(24),
-        excerpt: "First paragraph\nSecond paragraph".into(), ..Default::default()
+        feed: 1,
+        id: 1,
+        unread: true,
+        details: Some(Box::new(model::Details {
+            title: "宽字符 · words ".repeat(24),
+            excerpt: "First paragraph\nSecond paragraph".into(),
+            ..Default::default()
+        })),
+        ..Default::default()
     });
     for screen in 0..4 {
         match screen {
-            1 => { state.update(std::mem::take(&mut data)); state.act(Action::Section(1)); }
+            1 => {
+                state.update(std::mem::take(&mut data));
+                state.act(Action::Section(1));
+            }
             2 => state.act(Action::Panel),
             3 => state.act(Action::Open),
             _ => {}
         }
-        for (w, h) in [(0,0), (20,7), (34,12), (71,13), (72,12), (120,36), (180,62)] {
-            let mut buf = Buffer::empty(Rect::new(0,0,w,h));
+        for (w, h) in [
+            (0, 0),
+            (20, 7),
+            (34, 12),
+            (71, 13),
+            (72, 12),
+            (120, 36),
+            (180, 62),
+        ] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
             ui::render(&mut buf, &mut state, &mut pics, &mut controls);
-            assert!(controls.hits.iter().all(|(r,_)| r.right()<=w && r.bottom()<=h));
+            assert!(
+                controls
+                    .hits
+                    .iter()
+                    .all(|(r, _)| r.right() <= w && r.bottom() <= h)
+            );
         }
     }
     assert!(state.view == View::Reading);
@@ -265,18 +444,27 @@ fn resize_empty_tree_and_article_views() -> Result<()> {
 #[test]
 fn confirming_mark_read_focuses_the_same_section_then_steps_in_the_tree() -> Result<()> {
     let db = Store::open(std::path::Path::new(":memory:"))?;
-    db.import(&parse::opml(OPML)?)?;
+    db.import(&parse::opml(OPML)?.outlines)?;
     let (tx, rx) = unbounded();
     for section in [0, 1, 3] {
         let mut data = db.load()?;
-        data.articles.push(model::Article { id: 42, feed: 1, unread: true, ..Default::default() });
+        data.articles.push(model::Article {
+            id: 42,
+            feed: 1,
+            unread: true,
+            ..Default::default()
+        });
         let mut reader = Reader::new();
         reader.update(data);
         reader.act(Action::Section(1));
         reader.act(Action::Section(2));
         reader.act(Action::Step(1));
-        if section == 0 { reader.act(Action::Section(0)); }
-        if section == 1 { reader.act(Action::Step(-2)); }
+        if section == 0 {
+            reader.act(Action::Section(0));
+        }
+        if section == 1 {
+            reader.act(Action::Step(-2));
+        }
         reader.act(Action::ToggleUnread);
         assert!(reader.view == View::List);
         assert_eq!(reader.section, section);
@@ -305,19 +493,802 @@ fn in_app_import_reports_path_and_cause_even_on_a_broken_feed() -> Result<()> {
     prompt(&mut reader, Event::Key(KeyCode::Enter.into()), &tx)?;
     tx.send(Command::Quit)?;
     worker::run(db, commands, ui, false)?;
-    let error = rx.iter().find_map(|msg| match msg {
-        Message::Error(s) => Some(s),
-        _ => None,
-    }).context("missing import diagnostic")?;
+    let error = rx
+        .iter()
+        .find_map(|msg| match msg {
+            Message::Error(s) => Some(s),
+            _ => None,
+        })
+        .context("missing import diagnostic")?;
     assert!(error.contains(&path.display().to_string()), "{error}");
-    assert!(error.contains(&fs::metadata(&path).unwrap_err().to_string()), "{error}");
+    assert!(
+        error.contains(&fs::metadata(&path).unwrap_err().to_string()),
+        "{error}"
+    );
     reader.input_error = Some(error);
     reader.sections[0].error = Some("HTTP 503".into());
     let mut buf = Buffer::empty(Rect::new(0, 0, 52, 24));
-    let mut pics = Pictures::new(PathBuf::new());
+    let mut pics = Pictures::new(PathBuf::new(), Default::default());
     ui::render(&mut buf, &mut reader, &mut pics, &mut Controls::default());
-    let screen = buf.content.iter().map(|cell| cell.symbol()).collect::<String>();
+    let screen = buf
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
     assert!(screen.contains("feeds.opml"));
     assert!(screen.contains("os error"));
+    Ok(())
+}
+
+fn headlines(first: i64) -> model::Snapshot {
+    model::Snapshot {
+        sections: vec![model::Section {
+            name: "Newsfeed".into(),
+            ..Default::default()
+        }],
+        articles: (first..=5)
+            .map(|id| model::Article {
+                id,
+                feed: 1,
+                details: Some(Box::new(model::Details {
+                    feed_title: "Daily".into(),
+                    title: format!("Story {id}"),
+                    ..Default::default()
+                })),
+                published: store::now() - 240,
+                unread: true,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn unread_back_follows_next_story_after_reading_several() {
+    for refresh in [false, true] {
+        let mut reader = Reader::new();
+        reader.update(headlines(1));
+        reader.act(Action::ToggleUnread);
+        reader.act(Action::Open);
+        reader.mark(false);
+        reader.act(Action::Story(1));
+        reader.mark(false);
+        if refresh {
+            reader.update(headlines(0));
+        }
+        reader.act(Action::Back);
+        assert_eq!(reader.current().unwrap().id, 3);
+    }
+}
+
+#[test]
+fn arrivals_during_mark_confirmation_remain_unread() -> Result<()> {
+    for key in [KeyCode::Char('y'), KeyCode::Char('n'), KeyCode::Esc] {
+        let (tx, rx) = unbounded();
+        let mut reader = Reader::new();
+        reader.update(headlines(2));
+        reader.prompt = Some(('m', String::new()));
+        reader.update(headlines(1));
+        assert_eq!(reader.sections[0].unread, 4);
+        prompt(&mut reader, Event::Key(key.into()), &tx)?;
+        assert!(reader.prompt.is_none());
+        assert!(reader.articles[0].unread);
+        if key == KeyCode::Char('y') {
+            assert!(matches!(rx.try_recv(), Ok(Command::Mark(ids)) if ids == [2, 3, 4, 5]));
+            assert_eq!(reader.sections[0].unread, 1);
+        } else {
+            assert!(rx.try_recv().is_err());
+            assert_eq!(reader.sections[0].unread, 5);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_complete_headlines_are_clickable() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let mut reader = Reader::new();
+    reader.update(headlines(1));
+    let mut pics = Pictures::new(PathBuf::new(), Default::default());
+    let mut controls = Controls::default();
+    for (w, h) in [(34, 12), (80, 24), (100, 23), (120, 32), (120, 36)] {
+        let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+        ui::render(&mut buf, &mut reader, &mut pics, &mut controls);
+        let rows: Vec<_> = controls
+            .hits
+            .iter()
+            .filter(|(_, a)| matches!(a, Action::Row(_)))
+            .collect();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|(r, _)| r.height >= 6 && r.bottom() < h));
+        if (w, h) == (80, 24) {
+            assert_eq!(rows.len(), 3);
+        }
+    }
+}
+
+#[test]
+fn sidebar_reorders_siblings_and_preserves_nested_folders_across_imports() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("library");
+    let db = Store::open(&path)?;
+    let outlines = parse::opml(OPML)?.outlines;
+    db.import(&outlines)?;
+    let mut reader = Reader::new();
+    reader.update(db.load()?);
+    reader.act(Action::Section(1));
+    let work = reader.sections[1].id;
+    let tech = reader.sections[2].id;
+    assert!(db.move_outline(work, false)?.is_none());
+    assert!(db.move_outline(tech, true)?.is_none());
+    reader.replace_tree(db.move_outline(work, true)?.unwrap());
+    assert_eq!(reader.sections[reader.section].name, "Work");
+    assert_eq!(reader.sections[reader.section].expanded, Some(true));
+    assert_eq!(
+        reader.sections[reader.section + 1].parent,
+        Some(reader.section)
+    );
+    let extra = parse::Outline::Feed("Extra".into(), "https://example.org/extra".into());
+    db.import_into(&[extra], work)?;
+    db.move_outline(tech, true)?;
+    drop(db);
+    let db = Store::open(&path)?;
+    assert_eq!(db.import(&outlines)?, 0);
+    let sections = db.load()?.sections;
+    let names: Vec<_> = sections.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Newsfeed",
+            "Other",
+            "Same",
+            "Work",
+            "Extra",
+            "Tech & Design",
+            "Daily",
+            "Loose"
+        ]
+    );
+    assert_eq!(sections[6].parent, Some(5));
+    Ok(())
+}
+
+#[test]
+fn removing_last_membership_stops_refresh_and_preserves_archived_read_marks() -> Result<()> {
+    let db = Store::open(std::path::Path::new(":memory:"))?;
+    let outlines = parse::opml(OPML)?.outlines;
+    db.import(&outlines)?;
+    let feed = db.sources(true)?.remove(0);
+    let parsed = parse::feed(RSS.as_bytes(), &parse::url(&feed.url)?)?;
+    db.save(
+        feed.id,
+        Refresh {
+            parsed: Some(parsed),
+            etag: None,
+            modified: None,
+            delay: 900,
+        },
+    )?;
+    let data = db.load()?;
+    db.mark(&[data.articles[0].id])?;
+    db.unsubscribe(data.sections[3].id)?;
+    assert_eq!(db.load()?.articles.len(), 3);
+    db.unsubscribe(data.sections[5].id)?;
+    assert!(db.load()?.articles.is_empty());
+    assert!(!db.sources(true)?.iter().any(|s| s.id == feed.id));
+    assert_eq!(db.import(&outlines)?, 1);
+    assert!(!db.load()?.articles[0].unread);
+    Ok(())
+}
+
+#[test]
+fn subscribe_retains_invalid_url_and_adds_to_selected_folder() -> Result<()> {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let db = Store::open(std::path::Path::new(":memory:"))?;
+    db.import(&parse::opml(OPML)?.outlines)?;
+    let mut reader = Reader::new();
+    reader.update(db.load()?);
+    reader.act(Action::Section(1));
+    let (tx, rx) = unbounded();
+    reader.prompt = Some(('a', "invalid".into()));
+    let enter = || Event::Key(KeyCode::Enter.into());
+    prompt(&mut reader, enter(), &tx)?;
+    assert_eq!(reader.prompt.as_ref().unwrap().1, "invalid");
+    assert!(reader.input_error.is_some() && rx.try_recv().is_err());
+    let mut pics = Pictures::new(PathBuf::new(), Default::default());
+    for (w, h) in [(34, 12), (80, 24)] {
+        let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+        let mut ui = Controls::default();
+        ui::render(&mut buf, &mut reader, &mut pics, &mut ui);
+        assert_eq!(ui.hits.len(), 2);
+        assert!(
+            ui.hits
+                .iter()
+                .all(|(r, _)| r.right() <= w && r.bottom() <= h)
+        );
+        let screen = buf.content.iter().map(|c| c.symbol()).collect::<String>();
+        assert!(screen.contains("Add to  ·  Work"));
+    }
+    reader.prompt.as_mut().unwrap().1.clear();
+    prompt(
+        &mut reader,
+        Event::Paste(" https://news.example/rss ".into()),
+        &tx,
+    )?;
+    prompt(&mut reader, enter(), &tx)?;
+    assert!(matches!(rx.try_recv(), Ok(Command::Add(url, parent))
+        if url == "https://news.example/rss" && parent == reader.sections[1].id));
+    assert!(reader.prompt.is_none() && reader.input_error.is_none());
+    Ok(())
+}
+
+#[test]
+fn preview_gives_text_room_and_keeps_read_more_after_the_whole_excerpt() -> Result<()> {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let mut reader = Reader::new();
+    let mut data = headlines(5);
+    let article = data.articles[0].details.as_mut().unwrap();
+    let url = parse::url("https://example.org/")?;
+    let origin = Arc::new(parse::FeedOrigin::new(&url, false));
+    article.lead_image = Some(parse::Resource {
+        feed: origin.clone(),
+        url: "invalid".into(),
+    });
+    article.link = origin.resource(url.into());
+    article.excerpt = format!("{}Last line.", "winter ".repeat(300));
+    reader.update(data);
+    reader.act(Action::Open);
+    let mut pics = Pictures::new(PathBuf::new(), Default::default());
+    let mut ui = Controls::default();
+    let mut render = |reader: &mut Reader, lines| {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        ui.config.preview_lines = lines;
+        ui::render(&mut buf, reader, &mut pics, &mut ui);
+        let text: Vec<_> = buf
+            .content
+            .chunks(80)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect();
+        (text, ui.hits.iter().any(|(_, a)| matches!(a, Action::More)))
+    };
+    let (first, more) = render(&mut reader, 10);
+    assert!(!more && reader.article_mode == ArticleMode::Preview);
+    assert_eq!(
+        first.iter().filter(|line| line.contains("winter")).count(),
+        10
+    );
+    let (short, _) = render(&mut reader, 5);
+    assert_eq!(
+        short.iter().filter(|line| line.contains("winter")).count(),
+        5
+    );
+    reader.act(Action::Step(isize::MAX));
+    let (end, more) = render(&mut reader, 10);
+    assert!(more && end.iter().any(|line| line.contains("Last line.")));
+    Ok(())
+}
+
+#[test]
+fn unchanged_refresh_only_reloads_when_visible_state_changes() -> Result<()> {
+    let db = Store::open(std::path::Path::new(":memory:"))?;
+    db.import(&parse::opml(OPML)?.outlines)?;
+    let id = db.sources(true)?[0].id;
+    let unchanged = || Refresh {
+        parsed: None,
+        etag: None,
+        modified: None,
+        delay: 900,
+    };
+    assert!(!db.save(id, unchanged())?);
+    db.failure(id, "Offline", 0)?;
+    assert!(db.save(id, unchanged())?);
+    assert!(!db.save(id, unchanged())?);
+    Ok(())
+}
+
+#[test]
+fn fresh_interactive_library_gets_starters_once() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("library");
+    let db = open_library(&path, &[], true)?;
+    let sections = db.load()?.sections;
+    let names: Vec<_> = sections.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Newsfeed",
+            "BBC World",
+            "Technology",
+            "Ars Technica",
+            "Hackaday",
+            "Science & Space",
+            "NASA",
+            "NASA Images"
+        ]
+    );
+    assert_eq!(sections[2].feeds.len(), 2);
+    assert_eq!(sections[5].feeds.len(), 2);
+    assert_eq!(sections[4].parent, Some(2));
+    assert_eq!(sections[7].parent, Some(5));
+    let feeds = db.sources(false)?;
+    assert_eq!(feeds.len(), 5);
+    assert!(feeds.iter().all(|s| s.url.starts_with("https://")));
+    for s in sections.iter().skip(1).filter(|s| s.expanded.is_none()) {
+        db.unsubscribe(s.id)?;
+    }
+    drop(db);
+    let reopened = open_library(&path, &[], true)?;
+    assert!(reopened.sources(true)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn starters_skip_user_supplied_subscriptions_and_headless_runs() -> Result<()> {
+    let dir = tempdir()?;
+    let headless = open_library(&dir.path().join("headless"), &[], false)?;
+    assert!(headless.sources(true)?.is_empty());
+    let custom = worker::subscriptions(Command::Add("https://example.org/feed".into(), 0))?;
+    let db = open_library(&dir.path().join("custom"), &[custom], true)?;
+    let feeds = db.sources(true)?;
+    assert_eq!(feeds.len(), 1);
+    assert_eq!(feeds[0].url, "https://example.org/feed");
+    let imported = open_library(&dir.path().join("imported"), &[parse::opml(OPML)?], true)?;
+    assert_eq!(imported.sources(true)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn shifted_arrows_reorder_after_clicking_a_feed_without_stepping_through_stories() {
+    let mut reader = Reader::new();
+    let mut data = headlines(1);
+    data.sections.push(model::Section {
+        id: 1,
+        feeds: [1].into(),
+        ..Default::default()
+    });
+    reader.update(data);
+    reader.act(Action::Section(1));
+    assert!(reader.view == View::List);
+    for view in [reader.view, View::Tree] {
+        for (code, down) in [(KeyCode::Down, true), (KeyCode::Up, false)] {
+            let key = event::KeyEvent::new(code, KeyModifiers::SHIFT);
+            assert!(matches!(vertical_action(view, key), Action::Move(d) if d == down));
+            let step = if down { 1 } else { -1 };
+            assert!(matches!(vertical_action(View::Reading, key), Action::Step(n) if n == step));
+            assert!(matches!(vertical_action(view, code.into()), Action::Step(n) if n == step));
+        }
+    }
+}
+
+#[test]
+fn mixed_opml_exports_only_active_feeds_in_sidebar_order() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Store::open(&dir.path().join("library"))?;
+    let input = OPML
+        .replace(
+            "https://example.org/feed",
+            "https://example.org/feed?a=1&amp;b=2",
+        )
+        .replace("Daily", "A &quot;daily&quot; &amp; &lt;news&gt;")
+        .replace(
+            "</body>",
+            r#"<outline text="bad" xmlUrl="file:///tmp"/><outline type="rss"/></body>"#,
+        );
+    let batch = parse::opml(&input)?;
+    assert_eq!(batch.skipped, 2);
+    assert_eq!(db.import(&batch.outlines)?, 2);
+    let tree = db.load()?.sections;
+    db.move_outline(tree[1].id, true)?;
+    db.unsubscribe(tree[6].id)?;
+    let file = dir.path().join("backup.opml");
+    db.export(&file)?;
+    let text = fs::read_to_string(&file)?;
+    assert!(db.export(&file).is_err());
+    assert_eq!(fs::read_to_string(&file)?, text);
+    assert!(!text.contains("Loose"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o077, 0);
+    }
+    let copy = Store::open(&dir.path().join("copy"))?;
+    let restored = parse::opml(&text)?;
+    assert_eq!(restored.skipped, 0);
+    assert_eq!(copy.import(&restored.outlines)?, 1);
+    assert_eq!(
+        copy.sources(true)?[0].url,
+        "https://example.org/feed?a=1&b=2"
+    );
+    let sections = copy.load()?.sections;
+    assert_eq!(sections[1].name, "Other");
+    assert_eq!(sections[3].name, "Work");
+    assert_eq!(sections[4].name, "Tech & Design");
+    assert_eq!(sections[5].name, "A \"daily\" & <news>");
+    assert_eq!(sections[5].depth, 2);
+    assert_eq!(sections[5].feeds, sections[2].feeds);
+    Ok(())
+}
+
+#[test]
+fn undo_read_survives_deferred_refresh_and_reopen_in_all_folders() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("library");
+    let db = Store::open(&path)?;
+    db.import(&parse::opml(OPML)?.outlines)?;
+    let feed = db.sources(true)?.remove(0);
+    let response = || -> Result<Refresh> {
+        Ok(Refresh {
+            parsed: Some(parse::feed(RSS.as_bytes(), &parse::url(&feed.url)?)?),
+            etag: None,
+            modified: None,
+            delay: 900,
+        })
+    };
+    db.save(feed.id, response()?)?;
+    let mut reader = Reader::new();
+    assert!(reader.mark_unread().is_none());
+    reader.update(db.load()?);
+    reader.act(Action::ToggleUnread);
+    reader.act(Action::Open);
+    let ids = reader.mark(false);
+    db.mark(&ids)?;
+    reader.update(db.load()?);
+    assert_eq!(reader.sections[4].unread, 2);
+    let id = reader.mark_unread().unwrap();
+    assert_eq!(ids, [id]);
+    assert!(reader.mark_unread().is_none());
+    db.mark_unread(id)?;
+    reader.act(Action::Back);
+    assert_eq!(reader.current().unwrap().id, id);
+    assert_eq!(reader.rows.len(), 3);
+    for i in [0, 1, 2, 3, 4, 5] {
+        assert_eq!(reader.sections[i].unread, 3);
+    }
+    db.save(feed.id, response()?)?;
+    drop(db);
+    assert!(
+        Store::open(&path)?
+            .load()?
+            .articles
+            .iter()
+            .all(|a| a.unread)
+    );
+    Ok(())
+}
+
+#[test]
+fn shortcuts_close_without_acting_on_the_underlying_view() -> Result<()> {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let mut reader = Reader::new();
+    reader.update(headlines(1));
+    let mut pics = Pictures::new(PathBuf::new(), Default::default());
+    let mut controls = Controls::default();
+    let (tx, rx) = unbounded();
+    for view in [View::Tree, View::List, View::Reading] {
+        reader.view = view;
+        reader.prompt = Some(('?', String::new()));
+        for (w, h) in [(34, 12), (80, 24)] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+            ui::render(&mut buf, &mut reader, &mut pics, &mut controls);
+            let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+            assert!(text.contains("Shortcuts") && text.contains("Esc Close"));
+            assert!(text.contains("Quit") && text.contains("F2"));
+            if w == 34 && view != View::Reading {
+                assert!(text.contains("↑↓ Scroll"));
+            }
+            assert!(controls.hits.iter().all(|(_, a)| matches!(a, Action::Back)));
+        }
+        prompt(&mut reader, Event::Key(KeyCode::Char('m').into()), &tx)?;
+        assert!(reader.prompt.is_some());
+        prompt(&mut reader, Event::Key(KeyCode::Esc.into()), &tx)?;
+        assert!(reader.prompt.is_none() && reader.view == view);
+        assert!(rx.try_recv().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn history_keeps_unread_and_five_hundred_reads_per_feed_without_resurfacing_old_items() -> Result<()>
+{
+    let db = Store::open(Path::new(":memory:"))?;
+    db.import(&parse::opml(OPML)?.outlines)?;
+    let sources = db.sources(true)?;
+    let batch = || Refresh {
+        etag: None,
+        modified: None,
+        delay: 900,
+        parsed: Some(parse::Parsed {
+            entries: (0..510)
+                .map(|n| parse::Item {
+                    key: format!("item{n}"),
+                    published: Some(n),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }),
+    };
+    for feed in &sources {
+        db.save(feed.id, batch())?;
+    }
+    let ids = db
+        .load()?
+        .articles
+        .into_iter()
+        .filter(|a| a.published != 0)
+        .map(|a| a.id)
+        .collect::<Vec<_>>();
+    db.mark(&ids)?;
+    db.trim_history()?;
+    db.trim_history()?;
+    for feed in &sources {
+        db.save(feed.id, batch())?;
+    }
+    let data = db.load()?;
+    for feed in sources {
+        let articles: Vec<_> = data.articles.iter().filter(|a| a.feed == feed.id).collect();
+        assert_eq!(articles.len(), 501);
+        assert!(articles[500].unread && articles[500].published == 0);
+        assert!(
+            articles[..500]
+                .iter()
+                .all(|a| !a.unread && a.published >= 10)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn review_toggle_during_snapshot() {
+    let mut ui = Reader::new();
+    ui.update(headlines(1));
+    ui.act(Action::Open);
+    ui.mark(false);
+    // An older snapshot is deferred while reading.
+    ui.update(headlines(1));
+    assert_eq!(ui.mark_unread(), Some(1));
+    ui.act(Action::Back);
+    // This snapshot reflects only the mark-read command.
+    let mut middle = headlines(1);
+    middle.articles[0].unread = false;
+    ui.update(middle);
+    assert!(ui.articles[0].unread, "pending mark-unread was lost");
+}
+
+#[test]
+fn snapshot_only_retires_marks_after_the_corresponding_ack() {
+    let mut reader = Reader::new();
+    reader.update(headlines(1));
+    reader.act(Action::Open);
+    let ids = reader.mark(false);
+    reader.update(headlines(1));
+    reader.mark_unread();
+    reader.acknowledge(&ids);
+    let mut middle = headlines(1);
+    middle.articles[0].unread = false;
+    reader.update(middle);
+    reader.acknowledge(&ids);
+    reader.act(Action::Back);
+    assert!(reader.articles[0].unread);
+    let mut later = headlines(1);
+    later.articles[0].unread = false;
+    reader.update(later);
+    assert!(!reader.articles[0].unread);
+}
+
+#[test]
+fn older_bodies_are_evicted_without_moving_the_current_story() {
+    let mut reader = Reader::new();
+    let mut data = headlines(1);
+    data.articles = (0..80)
+        .map(|id| model::Article {
+            id,
+            ..Default::default()
+        })
+        .collect();
+    reader.update(data);
+    for i in 0..80 {
+        reader.act(Action::Row(i));
+        let details = reader.articles[i].details.get_or_insert_default();
+        details.full.push(model::Part::Text {
+            text: "x".repeat(86000),
+        });
+        details.excerpt = "y".repeat(2000);
+        reader.full_top = 30;
+        reader.trim_bodies();
+    }
+    let first = reader.articles[0].details.as_ref().unwrap();
+    assert!(first.full.is_empty() && first.excerpt.is_empty());
+    assert!(
+        reader
+            .articles
+            .iter()
+            .filter(|a| !a.details.as_ref().unwrap().full.is_empty())
+            .count()
+            <= 23
+    );
+    assert_eq!(reader.current().unwrap().id, 79);
+    assert!(
+        !reader
+            .current()
+            .unwrap()
+            .details
+            .as_ref()
+            .unwrap()
+            .full
+            .is_empty()
+    );
+    assert_eq!(reader.full_top, 30);
+}
+
+#[test]
+fn opml_skips_oversize_normalized_and_private_urls() -> Result<()> {
+    let raw = format!("https://example.org/{}", "界".repeat(950));
+    assert!(raw.len() < 8192 && parse::url(&raw).is_err());
+    let batch = parse::opml(&format!(
+        "<opml><body>
+        <outline xmlUrl='https://news.example/'/><outline xmlUrl='{raw}'/>
+        <outline xmlUrl='http://localhost:1234/'/></body></opml>"
+    ))?;
+    assert_eq!(batch.skipped, 2);
+    let db = Store::open(Path::new(":memory:"))?;
+    assert_eq!(db.import(&batch.outlines)?, 1);
+    Ok(())
+}
+
+#[test]
+fn opml_paste_error_and_wide_path_are_visible_together() -> Result<()> {
+    let mut reader = Reader::new();
+    let (tx, _rx) = unbounded();
+    let mut pics = Pictures::new(PathBuf::new(), Default::default());
+    for kind in ['i', 'e'] {
+        reader.prompt = Some((kind, format!("{}文.opml", "界".repeat(30))));
+        prompt(&mut reader, Event::Paste("first\nsecond".into()), &tx)?;
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 34, 12));
+        ui::render(&mut buf, &mut reader, &mut pics, &mut Controls::default());
+        let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(
+            text.contains("Paste one line") && text.contains(".opml▏"),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn old_library_upgrade_preserves_membership_order_history_and_permissions() -> Result<()> {
+    use rusqlite::Connection;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir()?;
+    let path = dir.path().join("db");
+    let fresh = Store::open(&path)?;
+    fresh.import(&parse::opml(OPML)?.outlines)?;
+    for file in ["db", "db-shm", "db-wal"] {
+        assert_eq!(
+            fs::metadata(dir.path().join(file))?.permissions().mode() & 0o077,
+            0
+        );
+    }
+    drop(fresh);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    let conn = Connection::open(&path)?;
+    conn.execute_batch("PRAGMA foreign_keys=OFF;
+        CREATE TABLE old_outlines (id INTEGER PRIMARY KEY,parent INTEGER NOT NULL,feed INTEGER REFERENCES feeds(id),title TEXT NOT NULL);
+        INSERT INTO old_outlines SELECT * FROM outlines;
+        DROP TABLE outlines;
+        ALTER TABLE old_outlines RENAME TO outlines;
+        INSERT INTO outline_order VALUES(1, 9);
+        DROP TABLE articles;
+        CREATE TABLE articles (id INTEGER PRIMARY KEY, feed INTEGER NOT NULL REFERENCES feeds(id),
+        uid TEXT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL, link TEXT, thumb TEXT, lead TEXT,
+        published INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 1, snippet TEXT NOT NULL, excerpt TEXT NOT NULL,
+        UNIQUE(feed,uid));
+        INSERT INTO articles VALUES(81,1,'uid','kept','writer',NULL,NULL,NULL,1,0,'s','body');
+        INSERT INTO read_history VALUES(1,'earlier');
+        UPDATE feeds SET retry_after=9999999999, next_fetch=9999999999;")?;
+    for _ in 0..2 {
+        let db = Store::open(&path)?;
+        for file in ["db", "db-shm", "db-wal"] {
+            assert_eq!(
+                fs::metadata(dir.path().join(file))?.permissions().mode() & 0o077,
+                0
+            );
+        }
+        assert_eq!(db.excerpt(81)?.as_deref(), Some("body"));
+        assert!(!db.load()?.articles[0].unread);
+        assert!(db.sources(true)?.is_empty());
+        assert!(db.retry_notice()?.contains("publisher hold"));
+        for sql in [
+            "SELECT position=9 FROM outline_order WHERE outline=1",
+            "SELECT count(*)=1 FROM read_history WHERE uid='earlier'",
+            "SELECT count(*)=0 FROM pragma_foreign_key_check",
+            "SELECT count(*)=2 FROM sqlite_schema WHERE name IN ('articles','outlines') AND sql LIKE '%AUTOINCREMENT%'",
+            "SELECT max(retry_after)<=unixepoch()+86400 AND max(next_fetch)<=unixepoch()+86400 FROM feeds",
+        ] {
+            assert!(
+                conn.query_row(sql, [], |row| row.get::<_, bool>(0))?,
+                "{sql}"
+            );
+        }
+    }
+    let last_outline: i64 = conn.query_row("SELECT max(id) FROM outlines", [], |r| r.get(0))?;
+    conn.execute("DELETE FROM outlines WHERE id=?1", [last_outline])?;
+    conn.execute(
+        "INSERT INTO outlines(parent,title) VALUES(0,'replacement')",
+        [],
+    )?;
+    assert!(conn.last_insert_rowid() > last_outline);
+    conn.execute("DELETE FROM articles WHERE id=81", [])?;
+    conn.execute("INSERT INTO articles(feed,uid,title,author,published,snippet,excerpt) VALUES(1,'next','new','author',1,'s','b')", [])?;
+    assert!(conn.last_insert_rowid() > 81);
+    let export = dir.path().join("test.opml");
+    Store::read_only(&path)?.export(&export)?;
+    assert_eq!(fs::metadata(export)?.permissions().mode() & 0o077, 0);
+    Ok(())
+}
+
+#[test]
+fn feed_limits_reject_overflow_without_losing_unread_articles() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("db");
+    let db = Store::open(&path)?;
+    let url = parse::url("https://news.example/feed")?;
+    db.import(&[parse::Outline::Feed(String::new(), url.to_string())])?;
+    let conn = rusqlite::Connection::open(&path)?;
+    conn.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+        INSERT INTO articles(feed,uid,title,author,published,snippet,excerpt)
+        SELECT 1,i,'saved','',i,'','body' FROM n;",
+    )?;
+    let refresh = || Refresh {
+        etag: Some("changed".into()),
+        modified: None,
+        delay: 900,
+        parsed: Some(parse::Parsed {
+            title: "Overflow".into(),
+            icon: None,
+            ttl: 0,
+            entries: vec![parse::Item {
+                key: "new".into(),
+                ..Default::default()
+            }],
+        }),
+    };
+    assert!(db.save(1, refresh()).is_err());
+    assert_eq!(db.active_count()?, 10000);
+    assert!(db.sources(true)?[0].etag.is_none());
+    assert!(db.load()?.articles.iter().all(|a| a.unread));
+    db.mark(&[1])?;
+    db.save(1, refresh())?;
+    assert_eq!(db.active_count()?, 10001);
+    let xml = format!(
+        "<rss version='2.0'><channel><title>Feed</title>{}</channel></rss>",
+        "<item><title>Headline</title></item>".repeat(5001)
+    );
+    assert!(
+        parse::feed(xml.as_bytes(), &url)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("5,000")
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_dns_results_do_not_grant_local_permission() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("db");
+    let db = Store::open(&path)?;
+    let url = "https://news.example/feed";
+    db.import(&[parse::Outline::Feed(String::new(), url.into())])?;
+    drop(db);
+    rusqlite::Connection::open(&path)?.execute_batch(
+        "CREATE TABLE local_feeds(feed INTEGER PRIMARY KEY); INSERT INTO local_feeds VALUES(1);",
+    )?;
+    let db = Store::open(&path)?;
+    assert!(!db.sources(true)?[0].local);
+    let local = worker::subscriptions(Command::AddLocal(url.into()))?;
+    db.import(&local.outlines)?;
+    assert!(Store::open(&path)?.sources(true)?[0].local);
     Ok(())
 }

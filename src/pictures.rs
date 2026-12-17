@@ -1,17 +1,36 @@
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    env, fs, io::Cursor, path::{Path, PathBuf}, thread,
-    time::{Duration, Instant},
+mod terminal;
+
+use terminal::Graphics;
+pub use terminal::{Input, detect};
+
+use crate::{
+    config::ImageProtocol,
+    net,
+    parse::{self, Resource},
 };
 use anyhow::{Result, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use image::{DynamicImage, ImageReader, Limits, imageops::FilterType};
-use ratatui::{buffer::Buffer, crossterm::terminal::window_size, layout::{Rect, Size}, widgets::Widget};
+use ratatui::{
+    buffer::Buffer,
+    layout::{Rect, Size},
+    style::Color,
+    widgets::Widget,
+};
 use ratatui_image::{
+    FontSize, Resize,
+    picker::{Picker, ProtocolType},
     protocol::{halfblocks::Halfblocks, kitty::Kitty},
     sliced::{SlicedImage, SlicedProtocol},
 };
-use crate::{net, parse::{self, Resource}};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    io::{Cursor, Write},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -23,36 +42,117 @@ struct Key {
 struct Request {
     key: Key,
     id: u32,
+    bounds: Option<Size>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Fit {
+    pub size: Size,
+    bounds: Size,
+}
+
+fn fitted((w, h): (u32, u32), bounds: Size, cell: (u32, u32)) -> Size {
+    let ratio = w as f32 / h as f32 * cell.1 as f32 / cell.0 as f32;
+    let cols = bounds
+        .width
+        .min((bounds.height as f32 * ratio).round() as u16)
+        .max(1);
+    Size::new(
+        cols,
+        ((cols as f32 / ratio).round() as u16).clamp(1, bounds.height),
+    )
 }
 
 struct Picture {
+    id: u32,
+    drawn: bool,
+    size: Size,
     dims: (u32, u32),
     image: SlicedProtocol,
     bytes: usize,
 }
 
 const MAX_FILE: u64 = 10 * 1024 * 1024;
+const CACHE_LIMIT: u64 = 256 * 1024 * 1024;
 const LIFETIME: Duration = Duration::from_secs(7 * 86400);
 
-fn expire(root: &Path) {
-    let Ok(entries) = fs::read_dir(root) else { return };
+#[derive(Clone)]
+struct DiskCache {
+    root: PathBuf,
+    written: Sender<u64>,
+}
+
+impl DiskCache {
+    fn new(root: PathBuf) -> Self {
+        let (written, sizes) = crossbeam_channel::unbounded();
+        if !root.as_os_str().is_empty() {
+            let path = root.clone();
+            thread::spawn(move || {
+                let mut used = trim_cache(&path, CACHE_LIMIT);
+                for bytes in sizes {
+                    used += bytes;
+                    if used > CACHE_LIMIT {
+                        // Leave room for new files before scanning again.
+                        used = trim_cache(&path, CACHE_LIMIT - 16 * 1024 * 1024);
+                    }
+                }
+            });
+        }
+        Self { root, written }
+    }
+}
+
+fn trim_cache(root: &Path, budget: u64) -> u64 {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut files = Vec::new();
+    let mut used = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let digest = name.split('.').next().unwrap_or_default();
-        if digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit())
+        if digest.len() == 64
+            && digest.bytes().all(|c| c.is_ascii_hexdigit())
             && (digest == name || name.ends_with(".tmp"))
-            && let Ok(time) = entry.metadata().and_then(|m| m.modified())
-            && time.elapsed().is_ok_and(|age| age >= LIFETIME) {
-            let _ = fs::remove_file(entry.path());
+            && let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(time) = meta.modified()
+        {
+            let expiry = if digest == name {
+                LIFETIME
+            } else {
+                Duration::from_secs(3600)
+            };
+            if time.elapsed().is_ok_and(|age| age >= expiry) {
+                let _ = fs::remove_file(entry.path());
+            } else if digest == name {
+                used += meta.len();
+                files.push((time, entry.path(), meta.len()));
+            }
         }
     }
+    if used > budget {
+        files.sort_unstable();
+        for (_, path, bytes) in files {
+            if used <= budget {
+                break;
+            }
+            if fs::remove_file(path).is_ok() {
+                used -= bytes;
+            }
+        }
+    }
+    used
 }
 
 fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format();
     let (w, h) = reader()?.into_dimensions()?;
-    ensure!(w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 24_000_000, "Image too large");
+    ensure!(
+        w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 24_000_000,
+        "Image too large"
+    );
     let mut limits = Limits::default();
     limits.max_image_width = Some(12000);
     limits.max_image_height = Some(12000);
@@ -62,56 +162,135 @@ fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     Ok(source.decode()?)
 }
 
-fn load(root: &Path, resource: &Resource, id: u32) -> Result<DynamicImage> {
+fn load(
+    cache: &DiskCache,
+    req: &Request,
+    protocol: ImageProtocol,
+) -> Result<(DynamicImage, (u32, u32), Size)> {
+    let resource = &req.key.resource;
     // Separate local responses from the public cache for the same URL.
-    let key = if resource.feed.local { parse::hash(&format!("local\0{}", resource.url)) }
-        else { parse::hash(&resource.url) };
-    let path = root.join(key);
+    let key = if resource.feed.local {
+        parse::hash(&format!("local\0{}", resource.url))
+    } else {
+        parse::hash(&resource.url)
+    };
+    let path = cache.root.join(&key);
     if let Ok(meta) = path.metadata()
         && meta.len() <= MAX_FILE
         && meta.modified()?.elapsed().unwrap_or_default() < LIFETIME
         && let Ok(bytes) = fs::read(&path)
-        && let Ok(img) = decode(&bytes) {
+        && let Ok(img) = scaled(&bytes, req, protocol)
+    {
         return Ok(img);
     }
     let bytes = net::bytes(net::get(resource)?, MAX_FILE)?;
-    let image = decode(&bytes)?;
-    let temp = path.with_extension(format!("{}-{id}.tmp", std::process::id()));
-    if fs::write(&temp, bytes).is_ok() {
-        let _ = fs::rename(temp, path);
+    let image = scaled(&bytes, req, protocol)?;
+    if let Ok(mut file) = tempfile::Builder::new()
+        .prefix(&format!("{key}."))
+        .suffix(".tmp")
+        .tempfile_in(&cache.root)
+        && file.write_all(&bytes).is_ok()
+        && file.persist(path).is_ok()
+    {
+        let _ = cache.written.send(bytes.len() as u64);
     }
     Ok(image)
 }
 
-fn encode(root: &Path, req: &Request, kitty: bool, passthrough: bool) -> Result<Picture> {
-    let original = load(root, &req.key.resource, req.id)?;
+fn scaled(
+    bytes: &[u8],
+    req: &Request,
+    protocol: ImageProtocol,
+) -> Result<(DynamicImage, (u32, u32), Size)> {
+    // Parallelize network and encoding work but only hold one full-size decode.
+    static DECODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _permit = DECODING.lock().unwrap_or_else(|p| p.into_inner());
+    let original = decode(bytes)?;
     let dims = (original.width(), original.height());
-    let Key { size, cell, .. } = req.key;
+    let cell = req.key.cell;
+    let size = req
+        .bounds
+        .map_or(req.key.size, |bounds| fitted(dims, bounds, cell));
     let w = cell.0 * u32::from(size.width);
     let h = cell.1 * u32::from(size.height);
-    let scale = (1000.0 / w as f32).min(820.0 / h as f32).min(1.);
-    let w = ((w as f32 * scale).round() as u32).max(1);
-    let h = ((h as f32 * scale).round() as u32).max(1);
-    // Crop in source coordinates first to bound work on extreme aspect ratios.
-    let crop_w = dims.0.min((u64::from(dims.1) * w as u64 / h as u64) as u32).max(1);
-    let crop_h = dims.1.min((u64::from(dims.0) * h as u64 / w as u64) as u32).max(1);
-    let img = original.crop_imm((dims.0-crop_w)/2, (dims.1-crop_h)/2, crop_w, crop_h)
-        .resize_exact(w, h, FilterType::Triangle);
-    let image = if kitty {
-        SlicedProtocol::Kitty(Kitty::new(img, size, req.id, passthrough, false, false)?)
+    // Sixel paints at 1:1. Kitty can scale to fit its cells, so provide Retina
+    // pixels on macOS without enlarging the original or exceeding the caps.
+    let (w, h) = if protocol == ImageProtocol::Sixel {
+        (w, h)
     } else {
-        SlicedProtocol::Halfblocks(Halfblocks::new(img, size)?)
+        let density = if protocol == ImageProtocol::Kitty && cfg!(target_os = "macos") {
+            2.0
+        } else {
+            1.0
+        };
+        let scale = (dims.0.min(1000) as f32 / w as f32)
+            .min(dims.1.min(820) as f32 / h as f32)
+            .min(density);
+        (
+            ((w as f32 * scale).round() as u32).max(1),
+            ((h as f32 * scale).round() as u32).max(1),
+        )
     };
-    Ok(Picture { dims, image, bytes: (w * h * 6) as usize })
+    // Crop in source coordinates first to bound work on extreme aspect ratios.
+    let crop_w = dims
+        .0
+        .min((u64::from(dims.1) * w as u64 / h as u64) as u32)
+        .max(1);
+    let crop_h = dims
+        .1
+        .min((u64::from(dims.0) * h as u64 / w as u64) as u32)
+        .max(1);
+    let crop = image::imageops::crop_imm(
+        &original,
+        (dims.0 - crop_w) / 2,
+        (dims.1 - crop_h) / 2,
+        crop_w,
+        crop_h,
+    );
+    let img = image::imageops::resize(&*crop, w, h, FilterType::Triangle);
+    Ok((DynamicImage::ImageRgba8(img), dims, size))
+}
+
+fn encode(
+    cache: &DiskCache,
+    req: &Request,
+    protocol: ImageProtocol,
+    passthrough: bool,
+) -> Result<Picture> {
+    let (img, dims, size) = load(cache, req, protocol)?;
+    let cell = req.key.cell;
+    let bytes = (img.width() * img.height() * 6) as usize;
+    let image = match protocol {
+        ImageProtocol::Kitty => {
+            SlicedProtocol::Kitty(Kitty::new(img, size, req.id, passthrough, false, false)?)
+        }
+        ImageProtocol::Sixel => {
+            // Supply the measured cell size. Only the UI thread may probe stdin.
+            #[allow(deprecated)]
+            let mut picker = Picker::from_fontsize(FontSize::new(cell.0 as u16, cell.1 as u16));
+            picker.set_protocol_type(ProtocolType::Sixel);
+            SlicedProtocol::new_with_resize(&picker, img, size, Resize::Crop(None))?
+        }
+        ImageProtocol::Halfblocks => SlicedProtocol::Halfblocks(Halfblocks::new(img, size)?),
+    };
+    Ok(Picture {
+        dims,
+        image,
+        bytes,
+        drawn: false,
+        size,
+        id: req.id,
+    })
 }
 
 pub struct Pictures {
-    kitty: bool,
+    protocol: ImageProtocol,
     cell: (u32, u32),
-    sizes: HashMap<Resource, (u32, u32)>,
+    passthrough: bool,
+    retired: Vec<u32>,
     cache: VecDeque<(Key, Picture)>,
     bytes: usize,
-    pending: HashSet<Key>,
+    pending: HashSet<Resource>,
     failed: HashMap<Resource, Instant>,
     jobs: Sender<Request>,
     ready: Receiver<(Key, Option<Picture>)>,
@@ -119,120 +298,382 @@ pub struct Pictures {
 }
 
 impl Pictures {
-    pub fn new(root: PathBuf) -> Self {
-        let cache = root.clone();
-        if !cache.as_os_str().is_empty() { thread::spawn(move || expire(&cache)); }
-        let term = env::var("TERM").unwrap_or_default();
-        let program = env::var("TERM_PROGRAM").unwrap_or_default();
-        let multiplexed = env::var_os("TMUX").is_some() || term.starts_with("tmux") || term.starts_with("screen");
-        let passthrough = env::var_os("TMUX").is_some() && std::process::Command::new("tmux")
-            .args(["display-message", "-p", "#{client_termname} #{allow-passthrough}"])
-            .output().ok().is_some_and(|out| {
-                let answer = String::from_utf8_lossy(&out.stdout);
-                let mut fields = answer.split_whitespace();
-                matches!(fields.next(), Some("xterm-ghostty" | "xterm-kitty"))
-                    && matches!(fields.next(), Some("on" | "all"))
-            });
-        let kitty = passthrough || (!multiplexed && (matches!(term.as_str(), "xterm-ghostty" | "xterm-kitty")
-            || matches!(program.as_str(), "ghostty" | "kitty")));
-        let (jobs, todo) = bounded::<Request>(12);
+    pub fn new(root: PathBuf, graphics: Graphics) -> Self {
+        let Graphics {
+            protocol,
+            passthrough,
+            cell,
+        } = graphics;
+        let disk = DiskCache::new(root);
+        let (jobs, todo) = bounded::<Request>(3);
         let (tx, ready) = bounded(8);
         for _ in 0..3 {
-            let (todo, tx, root) = (todo.clone(), tx.clone(), root.clone());
+            let (todo, tx, disk) = (todo.clone(), tx.clone(), disk.clone());
             thread::spawn(move || {
                 for req in todo {
-                    let pic = std::panic::catch_unwind(|| encode(&root, &req, kitty, passthrough))
-                        .ok().and_then(Result::ok);
-                    if tx.send((req.key, pic)).is_err() { break; }
+                    let pic =
+                        std::panic::catch_unwind(|| encode(&disk, &req, protocol, passthrough))
+                            .ok()
+                            .and_then(Result::ok);
+                    if tx.send((req.key, pic)).is_err() {
+                        break;
+                    }
                 }
             });
         }
-        let mut pics = Self {
-            kitty, cell: (10,20), sizes: HashMap::new(), cache: VecDeque::new(),
-            bytes: 0, pending: HashSet::new(), failed: HashMap::new(), jobs, ready,
+        Self {
+            protocol,
+            cell: cell.unwrap_or((10, 20)),
+            passthrough,
+            retired: Vec::new(),
+            cache: VecDeque::new(),
+            bytes: 0,
+            pending: HashSet::new(),
+            failed: HashMap::new(),
+            jobs,
+            ready,
             next_id: (std::process::id() % 8192) << 10,
-        };
-        pics.resize();
-        pics
+        }
     }
 
     pub fn poll(&mut self) -> bool {
         let mut dirty = false;
-        while let Ok((key, result)) = self.ready.try_recv() {
+        while let Ok((mut key, result)) = self.ready.try_recv() {
             dirty = true;
-            self.pending.remove(&key);
+            self.pending.remove(&key.resource);
             if let Some(pic) = result {
                 self.failed.remove(&key.resource);
-                self.sizes.insert(key.resource.clone(), pic.dims);
+                key.size = pic.size;
                 self.bytes += pic.bytes;
                 self.cache.push_front((key, pic));
-                while self.bytes > 64 * 1024 * 1024 || self.cache.len() > 160 {
-                    self.bytes -= self.cache.pop_back().unwrap().1.bytes;
+                while self.cache.len() > 1
+                    && (self.bytes > 64 * 1024 * 1024 || self.cache.len() > 160)
+                {
+                    let (_, old) = self.cache.pop_back().unwrap();
+                    self.bytes -= old.bytes;
+                    if self.protocol == ImageProtocol::Kitty && old.drawn {
+                        self.retired.push(old.id);
+                    }
                 }
             } else {
+                if self.failed.len() >= 160
+                    && let Some(old) = self
+                        .failed
+                        .iter()
+                        .min_by_key(|(_, time)| **time)
+                        .map(|(path, _)| path.clone())
+                {
+                    self.failed.remove(&old);
+                }
                 self.failed.insert(key.resource, Instant::now());
             }
         }
-        dirty
+        let before = self.failed.len();
+        self.failed.retain(|_, t| t.elapsed().as_secs() < 300);
+        dirty || self.failed.len() < before
     }
 
-    pub fn resize(&mut self) {
-        if let Ok(s) = window_size() {
-            let w = u32::from(s.width / s.columns.max(1));
-            let h = u32::from(s.height / s.rows.max(1));
-            if (3..=64).contains(&w) && (6..=128).contains(&h) { self.cell = (w,h); }
+    pub fn flush_retired(&mut self, mut output: impl Write) -> std::io::Result<()> {
+        if self.retired.is_empty() {
+            return Ok(());
+        }
+        for id in self.retired.drain(..) {
+            if self.passthrough {
+                write!(
+                    output,
+                    "\x1bPtmux;\x1b\x1b_Ga=d,d=I,i={id},q=2\x1b\x1b\\\x1b\\"
+                )?;
+            } else {
+                write!(output, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\")?;
+            }
+        }
+        output.flush()
+    }
+
+    pub fn resize(&mut self, input: &mut Input) {
+        if !input.queried_cell
+            && let Some(cell) = terminal::window_cell()
+        {
+            self.cell = cell;
+        } else if self.protocol != ImageProtocol::Halfblocks && !self.passthrough {
+            input.schedule_cell();
         }
     }
 
+    pub fn poll_cell(&mut self, input: &mut Input) -> std::io::Result<bool> {
+        if let Some(cell) = input.poll_cell()?
+            && cell != self.cell
+        {
+            self.cell = cell;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn mode(&self) -> &'static str {
-        if self.kitty { "Kitty" } else { "Half blocks" }
+        match self.protocol {
+            ImageProtocol::Kitty => "Kitty",
+            ImageProtocol::Sixel => "Sixel",
+            ImageProtocol::Halfblocks => "Half blocks",
+        }
     }
 
     pub fn thumb_width(&self, height: u16) -> u16 {
         (height as f32 * self.cell.1 as f32 / self.cell.0 as f32 * 4. / 3.).round() as u16
     }
 
-    pub fn fit(&self, path: &Resource, width: u16, max_height: u16) -> Size {
-        if self.failed.get(path).is_some_and(|t| t.elapsed().as_secs() < 300) {
-            return Size::new(width, 1);
-        }
-        let (w, h) = self.sizes.get(path).copied().unwrap_or((16,9));
-        let ratio = w as f32 / h as f32 * self.cell.1 as f32 / self.cell.0 as f32;
-        let cols = width.min((max_height as f32 * ratio).round() as u16).max(1);
-        Size::new(cols, ((cols as f32 / ratio).round() as u16).clamp(1, max_height))
+    pub fn fit(&self, path: &Resource, width: u16, max_height: u16) -> Fit {
+        let (width, max_height) = if self.protocol == ImageProtocol::Sixel {
+            (
+                width.min((1000 / self.cell.0) as u16),
+                max_height.min((820 / self.cell.1) as u16),
+            )
+        } else {
+            (width, max_height)
+        };
+        let bounds = Size::new(width, max_height);
+        let size = if self.failed.contains_key(path) {
+            Size::new(width, 1)
+        } else {
+            let dims = self
+                .cache
+                .iter()
+                .find(|(k, _)| &k.resource == path)
+                .map_or((16, 9), |(_, pic)| pic.dims);
+            fitted(dims, bounds, self.cell)
+        };
+        Fit { size, bounds }
     }
 
-    fn cached(&mut self, path: &Resource, size: Size) -> Option<&SlicedProtocol> {
-        let key = Key { resource: path.clone(), cell: self.cell, size };
-        if let Some(index) = self.cache.iter().position(|(k,_)| *k == key) {
+    fn cached(
+        &mut self,
+        path: &Resource,
+        size: Size,
+        bounds: Option<Size>,
+    ) -> Option<&SlicedProtocol> {
+        let key = Key {
+            resource: path.clone(),
+            cell: self.cell,
+            size,
+        };
+        if let Some(index) = self.cache.iter().position(|(k, _)| *k == key) {
             let pair = self.cache.remove(index)?;
             self.cache.push_front(pair);
+            self.cache[0].1.drawn = true;
             return Some(&self.cache[0].1.image);
         }
-        if !self.pending.contains(&key) && !self.failed.get(path).is_some_and(|t| t.elapsed().as_secs() < 300) {
-            self.next_id += 1;
-            if self.jobs.try_send(Request { key: key.clone(), id: self.next_id }).is_ok() {
-                self.pending.insert(key);
+        if !self.pending.contains(path) && !self.failed.contains_key(path) {
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            if self
+                .jobs
+                .try_send(Request {
+                    key: key.clone(),
+                    id: self.next_id,
+                    bounds,
+                })
+                .is_ok()
+            {
+                self.pending.insert(key.resource);
             }
         }
         None
     }
 
-    pub fn icon(&mut self, buf: &mut Buffer, path: &Resource, area: Rect) -> bool {
-        let Some(image) = self.cached(path, area.as_size()) else { return false };
+    pub fn tile(
+        &mut self,
+        buf: &mut Buffer,
+        path: &Resource,
+        area: Rect,
+        background: Color,
+    ) -> bool {
+        let Some(image) = self.cached(path, area.as_size(), None) else {
+            return false;
+        };
+        // The entire Sixel payload lives in the first cell. A highlight change
+        // behind the image must not cause ratatui to transmit it again.
+        if matches!(image, SlicedProtocol::Sixel(_)) {
+            buf[(area.x, area.y)].set_bg(background);
+        }
         SlicedImage::new(image, (0, 0).into()).render(area, buf);
         true
     }
 
-    pub fn paint(&mut self, buf: &mut Buffer, path: &Resource, size: Size, area: Rect, y: i32) {
-        if y >= i32::from(area.height) || y + i32::from(size.height) <= 0 { return; }
-        if let Some(image) = self.cached(path, size) {
+    pub fn paint(&mut self, buf: &mut Buffer, path: &Resource, fit: Fit, area: Rect, y: i32) {
+        let size = fit.size;
+        if y >= i32::from(area.height) || y + i32::from(size.height) <= 0 {
+            return;
+        }
+        if let Some(image) = self.cached(path, size, Some(fit.bounds)) {
             let x = (area.width - size.width) / 2;
             SlicedImage::new(image, (x as i16, y as i16).into()).render(area, buf);
         } else {
-            let s = if self.failed.contains_key(path) { "No image" } else { "…" };
-            buf.set_stringn(area.x, area.y + y.max(0) as u16, s, area.width as usize,
-                ratatui::style::Color::DarkGray);
+            let s = if self.failed.contains_key(path) {
+                "No image"
+            } else {
+                "…"
+            };
+            buf.set_stringn(
+                area.x,
+                area.y + y.max(0) as u16,
+                s,
+                area.width as usize,
+                ratatui::style::Color::DarkGray,
+            );
         }
     }
+}
+
+impl Drop for Pictures {
+    fn drop(&mut self) {
+        if self.protocol == ImageProtocol::Kitty {
+            self.retired.extend(
+                self.cache
+                    .iter()
+                    .filter(|(_, p)| p.drawn)
+                    .map(|(_, p)| p.id),
+            );
+            let _ = self.flush_retired(std::io::stdout().lock());
+        }
+    }
+}
+
+#[test]
+fn cache_removes_expired_files_then_oldest_thumbnails_only() -> Result<()> {
+    use std::time::SystemTime;
+    let dir = tempfile::tempdir()?;
+    let path = |name| dir.path().join(parse::hash(name));
+    let now = SystemTime::now();
+    for (name, age) in [
+        ("expired", LIFETIME),
+        ("old", Duration::from_secs(600)),
+        ("new", Duration::ZERO),
+    ] {
+        let file = fs::File::create(path(name))?;
+        file.set_len(25)?;
+        file.set_modified(now - age)?;
+    }
+    let other = dir.path().join("notes.txt");
+    let pending = path("pending").with_extension("123-1.tmp");
+    fs::write(&other, "notes")?;
+    fs::write(&pending, "still downloading")?;
+    let interrupted = path("crashed").with_extension("abc123.tmp");
+    fs::File::create(&interrupted)?.set_modified(now - Duration::from_secs(3601))?;
+    assert_eq!(trim_cache(dir.path(), 30), 25);
+    assert!(!path("expired").exists() && !path("old").exists());
+    assert!(!interrupted.exists());
+    assert!(path("new").exists() && pending.exists() && other.exists());
+    Ok(())
+}
+
+#[test]
+fn sixel_highlight_reuses_the_image_and_article_scrolling_clips_it() -> Result<()> {
+    // The library's Picker constructor can change live tmux pane settings.
+    // Keep the same guard as the interactive app.
+    if terminal::current() == terminal::Terminal::Tmux {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let url = parse::url("https://example.org/image.png")?;
+    let resource = Resource {
+        feed: parse::FeedOrigin::new(&url, false).into(),
+        url: url.to_string(),
+    };
+    DynamicImage::new_rgb8(8, 8).save_with_format(
+        root.path().join(parse::hash(&resource.url)),
+        image::ImageFormat::Png,
+    )?;
+    let area = Rect::new(0, 0, 6, 4);
+    let req = Request {
+        id: 1,
+        bounds: None,
+        key: Key {
+            resource: resource.clone(),
+            size: area.as_size(),
+            cell: (9, 18),
+        },
+    };
+    let graphics = Graphics {
+        protocol: ImageProtocol::Sixel,
+        cell: Some(req.key.cell),
+        passthrough: false,
+    };
+    let picture = encode(
+        &DiskCache::new(root.path().into()),
+        &req,
+        graphics.protocol,
+        false,
+    )?;
+    let mut pics = Pictures::new(PathBuf::new(), graphics);
+    pics.cache.push_front((req.key, picture));
+    let mut plain = Buffer::empty(area);
+    let mut selected = Buffer::empty(area);
+    selected.set_style(area, ratatui::style::Style::new().bg(Color::Blue));
+    assert!(pics.tile(&mut plain, &resource, area, Color::Black));
+    assert!(pics.tile(&mut selected, &resource, area, Color::Black));
+    let data = plain[(0, 0)].symbol();
+    assert!(data.contains("\x1bP") && data.contains(";54;72"));
+    assert!(plain.diff(&selected).is_empty());
+
+    let mut clipped = Buffer::empty(area);
+    pics.paint(
+        &mut clipped,
+        &resource,
+        Fit {
+            size: area.as_size(),
+            bounds: area.as_size(),
+        },
+        area,
+        -1,
+    );
+    assert!(clipped[(0, 0)].symbol().contains(";54;54"));
+    Ok(())
+}
+
+#[test]
+fn kitty_cleanup_targets_only_owned_ids() -> Result<()> {
+    let mut pics = Pictures::new(PathBuf::new(), Graphics::default());
+    for wrapped in [false, true] {
+        pics.passthrough = wrapped;
+        pics.retired.extend([37, 58]);
+        let mut output = Vec::new();
+        pics.flush_retired(&mut output)?;
+        pics.flush_retired(&mut output)?;
+        let text = String::from_utf8(output)?;
+        assert_eq!(text.matches("a=d,d=I,i=").count(), 2);
+        assert!(text.contains("i=37,q=2") && text.contains("i=58,q=2"));
+        assert_eq!(text.starts_with("\x1bPtmux;\x1b\x1b_G"), wrapped);
+        assert_eq!(text.ends_with("\x1b\x1b\\\x1b\\"), wrapped);
+    }
+    Ok(())
+}
+
+#[test]
+fn first_encode_uses_actual_portrait_dimensions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let url = parse::url("https://example.org/portrait.png")?;
+    let resource = Resource {
+        feed: parse::FeedOrigin::new(&url, false).into(),
+        url: url.to_string(),
+    };
+    DynamicImage::new_rgb8(20, 80).save_with_format(
+        root.path().join(parse::hash(&resource.url)),
+        image::ImageFormat::Png,
+    )?;
+    let req = Request {
+        id: 3,
+        key: Key {
+            resource,
+            cell: (9, 18),
+            size: Size::new(30, 9),
+        },
+        bounds: Some(Size::new(30, 20)),
+    };
+    let pic = encode(
+        &DiskCache::new(root.path().into()),
+        &req,
+        ImageProtocol::Kitty,
+        false,
+    )?;
+    assert_eq!(pic.size, Size::new(10, 20));
+    Ok(())
 }

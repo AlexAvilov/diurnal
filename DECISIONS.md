@@ -1,6 +1,6 @@
 # Decisions
 
-Short record of what was looked at and decided on 14–15 December 2026. The research reports and mockups behind these were deleted once the decisions were made.
+Short record of what was looked at and decided on 14–16 December 2026. The research reports and mockups behind these were deleted once the decisions were made.
 
 ## What we are building
 A standalone terminal RSS reader (Diurnal, command `diurnal`) for one habit: open it, scan headlines, read an article here and there. It fetches feeds itself and stores them locally.
@@ -17,5 +17,5 @@ A standalone terminal RSS reader (Diurnal, command `diurnal`) for one habit: ope
 - **Stack:** Rust, ratatui, ratatui-image, SQLite.
 - **Layout:** left feed tree (loose feeds, collapsible folders, unread counts, bold when unread, red when a feed is broken); main list of rows with thumbnail, title, feed name, two-line snippet, age; selected row outlined, read titles dimmed.
 - **Article view:** opens at once with the feed's own content. "Read more" fetches the publisher page and shows the full article with inline images in the same view. Manual for now; a per-feed "always load full article" setting may come later. A key opens the browser as fallback.
-- **Terminal:** built for Ghostty or Kitty (kitty graphics protocol). Inside tmux, images need passthrough turned on; otherwise coloured blocks are shown.
+- **Terminal graphics** — Diurnal prefers Kitty graphics, then Sixel, then colored half blocks. See [supported terminals and tmux settings](docs/settings.md#images-and-layout).
 - **Name:** Diurnal, an old word for a daily newsbook. `simplerss` was rejected because a paid web product, a browser extension and a .NET library already use it; `courant` because two active tools already install that command and a feed reader of that name exists.
