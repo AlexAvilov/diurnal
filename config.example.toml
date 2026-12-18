@@ -1,5 +1,9 @@
-# Start with only unread stories. Press u to switch while reading.
+# Start with only unread stories. Press u to switch while browsing.
 unread_only = false
+
+# Offer to review the oldest saves at this count. Set to 0 to hide the reminder.
+# You can always save more stories.
+saved_reminder = 200
 
 # Leave room for this many lines of feed text above the fold when possible.
 # Longer stories are always available by scrolling.

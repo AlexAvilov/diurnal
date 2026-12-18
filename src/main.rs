@@ -98,7 +98,7 @@ fn start() -> Result<()> {
                     diurnal --export FILE.opml\n\
                     diurnal --version\n\
                     Config defaults to $XDG_CONFIG_HOME/diurnal/config.toml or ~/.config/diurnal/config.toml\n\
-                    ?  Help    a  Subscribe    i/e  Import/export OPML    r  Refresh    u  Filter    U  Mark unread    q  Quit"
+                    ?  Help    a  Subscribe    i/e  Import/export OPML    r  Refresh    s  Save/unsave    u  Filter    U  Mark unread    q  Quit"
                 );
                 return Ok(());
             }
@@ -152,7 +152,7 @@ fn start() -> Result<()> {
             )
         })
     };
-    // FIFO ensures queued read marks are committed before closing the database.
+    // FIFO ensures queued changes are committed before closing the database.
     let _ = tx.send(Command::Quit);
     // Drain the bounded result channel while the worker finishes queued writes.
     for _ in rx {}
@@ -332,11 +332,16 @@ fn run(
                 Message::Count(_) => {}
                 Message::Data(data) => reader.update(data),
                 Message::Acknowledged(ids) => reader.acknowledge(&ids),
+                Message::Saved(id, result) => {
+                    if reader.finish_save(id, result) {
+                        tx.send(Command::Reload)?;
+                    }
+                }
                 Message::Missing(id) => {
                     if reader.view == View::Reading && reader.current().is_some_and(|a| a.id == id)
                     {
                         reader.act(Action::Back);
-                        ui.notice = Some("Story removed from saved history");
+                        ui.notice = Some("Story no longer in your library");
                     }
                 }
                 Message::Tree(tree) => reader.replace_tree(tree),
@@ -501,6 +506,15 @@ fn run(
                     }
                     continue;
                 }
+                Char('s') if reader.view != View::Tree => {
+                    if let Some((id, save)) = reader.toggle_saved() {
+                        tx.send(Command::SetSaved(id, save))?;
+                        dirty = true;
+                    }
+                    continue;
+                }
+                Char('o') if ui.reminder_visible() => ReviewOldest,
+                Char('o') if browsing && reader.in_saved() => ToggleOldest,
                 F(2) => {
                     show_time = !show_time;
                     dirty = true;
@@ -514,6 +528,7 @@ fn run(
                 Enter | Char('f') if !browsing => More,
                 Char('b') if !browsing && k.kind == KeyEventKind::Press => Browser,
                 Enter => Open,
+                Esc if ui.reminder_visible() => DismissReminder,
                 Esc => Back,
                 Char('h') | Left | Char('l') | Right | Tab | BackTab => Panel,
                 Char('u') if browsing => ToggleUnread,
@@ -526,7 +541,7 @@ fn run(
                 Char('a') if browsing => Subscribe,
                 Char('d')
                     if reader.view == View::Tree
-                        && reader.section != 0
+                        && reader.sections[reader.section].id > 0
                         && reader.sections[reader.section].expanded.is_none() =>
                 {
                     reader.prompt = Some(('d', String::new()));
@@ -552,12 +567,8 @@ fn run(
                         }
                     }
                     MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                        if browsing {
-                            reader.view = if ui.sidebar.contains(pos) {
-                                View::Tree
-                            } else {
-                                View::List
-                            };
+                        if browsing && ui.sidebar.contains(pos) != (reader.view == View::Tree) {
+                            reader.act(Panel);
                         }
                         Step(if m.kind == MouseEventKind::ScrollDown {
                             1
@@ -576,10 +587,12 @@ fn run(
             continue;
         }
         if let Move(down) = action {
+            if reader.view == View::List {
+                reader.act(Panel);
+            }
             let id = reader.sections[reader.section].id;
-            reader.view = View::Tree;
-            if id == 0 {
-                ui.notice = Some("Newsfeed is pinned · select a feed or folder to move");
+            if id <= 0 {
+                ui.notice = Some("Select a feed or folder to move");
             } else {
                 tx.send(Command::Move(id, down))?;
             }

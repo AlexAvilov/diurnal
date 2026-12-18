@@ -15,11 +15,15 @@ use crate::{
 
 pub const MAX_WAIT: i64 = 24 * 60 * 60;
 
-pub fn now() -> i64 {
+pub fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as i64
+        .as_millis() as i64
+}
+
+pub fn now() -> i64 {
+    now_millis() / 1000
 }
 
 pub fn age(unix: i64) -> String {
@@ -148,6 +152,14 @@ impl Store {
                 ))?,
                 Some(false) => {}
             }
+        }
+        // Add the timestamp after the legacy table rebuild, which copies the old columns.
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('articles') WHERE name='saved_at')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            tx.execute_batch("ALTER TABLE articles ADD COLUMN saved_at INTEGER")?;
         }
         tx.execute_batch("
             CREATE UNIQUE INDEX IF NOT EXISTS membership ON outlines(parent, feed);
@@ -408,6 +420,20 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_saved(&self, id: i64, stamp: Option<i64>) -> Result<Option<i64>> {
+        // Milliseconds distinguish successive saves even when reviewing quickly.
+        // Preserve the first save time if a second window also saves this story.
+        self.0
+            .query_row(
+                "UPDATE articles SET saved_at=CASE WHEN ?2 IS NOT NULL THEN coalesce(saved_at,?2) END
+                 WHERE id=?1 RETURNING saved_at",
+                params![id, stamp],
+                |row| row.get(0),
+            )
+            .optional()?
+            .context("Story no longer available")
+    }
+
     // Run after the last queued mark. Only the feed and hashed entry ID
     // survive for older stories, so a repeated item cannot return as unread.
     pub fn trim_history(&self) -> Result<()> {
@@ -417,13 +443,13 @@ impl Store {
             SELECT feed,uid FROM (
                 SELECT feed,uid,row_number() OVER (
                     PARTITION BY feed ORDER BY published DESC,id DESC
-                ) AS rank FROM articles WHERE unread=0
+                ) AS rank FROM articles WHERE unread=0 AND saved_at IS NULL
             ) WHERE rank > 500",
             [],
         )?;
         if added > 0 {
             tx.execute(
-                "DELETE FROM articles WHERE unread=0 AND EXISTS (
+                "DELETE FROM articles WHERE unread=0 AND saved_at IS NULL AND EXISTS (
                 SELECT 1 FROM read_history h WHERE h.feed=articles.feed AND h.uid=articles.uid
             )",
                 [],
@@ -517,10 +543,7 @@ impl Store {
             );
         }
         let resource = |id: i64, url: Option<String>| origins.get(&id)?.resource(url?);
-        let mut sections = vec![Section {
-            name: "Newsfeed".into(),
-            ..Section::default()
-        }];
+        let mut sections = Section::pinned();
         let mut indices = HashMap::new();
         let mut st = self.ordered_outlines()?;
         let mut rows = st.query([])?;
@@ -554,8 +577,11 @@ impl Store {
 
     pub fn active_count(&self) -> Result<usize> {
         let n: i64 = self.0.query_row(
-            "SELECT count(*) FROM articles a WHERE EXISTS (SELECT 1 FROM outlines o WHERE o.feed=a.feed)",
-            [], |r| r.get(0))?;
+            "SELECT count(*) FROM articles a WHERE a.saved_at IS NOT NULL
+              OR EXISTS (SELECT 1 FROM outlines o WHERE o.feed=a.feed)",
+            [],
+            |r| r.get(0),
+        )?;
         Ok(n as usize)
     }
 
@@ -564,9 +590,12 @@ impl Store {
         let sections = self.load_tree()?;
         let articles = tx
             .prepare(
-                "SELECT id,feed,published,unread FROM articles a
-             WHERE EXISTS (SELECT 1 FROM outlines o WHERE o.feed=a.feed)
-             ORDER BY published DESC,id DESC",
+                "SELECT a.id,a.feed,a.published,a.unread,a.saved_at,sub.feed IS NULL
+                 FROM articles a
+                 LEFT JOIN (SELECT DISTINCT feed FROM outlines WHERE feed IS NOT NULL) sub
+                   ON sub.feed=a.feed
+                 WHERE sub.feed IS NOT NULL OR a.saved_at IS NOT NULL
+                 ORDER BY a.published DESC,a.id DESC",
             )?
             .query_map([], |row| {
                 Ok(Article {
@@ -574,6 +603,8 @@ impl Store {
                     feed: row.get(1)?,
                     published: row.get(2)?,
                     unread: row.get(3)?,
+                    saved_at: row.get(4)?,
+                    detached: row.get(5)?,
                     details: None,
                 })
             })?
@@ -591,7 +622,7 @@ impl Store {
         let mut rows = stmt.query([id])?;
         let Some(row) = rows.next()? else {
             return Ok(Details {
-                title: "Story removed from saved history".into(),
+                title: "Story no longer in your library".into(),
                 ..Details::default()
             });
         };

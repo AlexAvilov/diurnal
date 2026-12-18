@@ -22,8 +22,10 @@ pub enum Command {
     Import(PathBuf),
     Export(PathBuf),
     Refresh,
+    Reload,
     Mark(Vec<i64>),
     Unread(i64),
+    SetSaved(i64, Option<i64>),
     Excerpt(i64),
     Quit,
 }
@@ -37,6 +39,7 @@ pub enum Message {
     Finished(usize, usize, String),
     Count(usize),
     Acknowledged(Vec<i64>),
+    Saved(i64, Result<Option<i64>>),
     Missing(i64),
     Error(String),
 }
@@ -184,12 +187,13 @@ pub fn run(
         select! {
             recv(commands) -> command => match command {
                 Err(_) | Ok(Command::Quit) => return db.trim_history(),
+                Ok(Command::Reload) => ui.send(Message::Data(db.load()?))?,
                 Ok(Command::Refresh) => {
                     if active.is_empty() { refresh = Some(true); }
                     else { ui.send(Message::Status("Refresh in progress…".into()))?; }
                 }
                 Ok(cmd @ (Command::Mark(_) | Command::Unread(_) | Command::Excerpt(_)
-                      | Command::Move(..) | Command::Unsubscribe(_))) => {
+                      | Command::SetSaved(..) | Command::Move(..) | Command::Unsubscribe(_))) => {
                     if let Err(error) = apply(&db, &ui, cmd) {
                         ui.send(Message::Data(db.load()?))?;
                         ui.send(Message::Error(parse::diagnostic(&error)))?;
@@ -251,6 +255,9 @@ fn apply(db: &Store, ui: &Sender<Message>, command: Command) -> Result<()> {
             ui.send(Message::Acknowledged(vec![id]))?;
             result?;
         }
+        Command::SetSaved(id, save) => {
+            ui.send(Message::Saved(id, db.set_saved(id, save)))?;
+        }
         Command::Excerpt(id) => match db.excerpt(id)? {
             Some(body) => ui.send(Message::Excerpt(id, body))?,
             None => {
@@ -270,7 +277,7 @@ fn apply(db: &Store, ui: &Sender<Message>, command: Command) -> Result<()> {
             db.unsubscribe(id)?;
             ui.send(Message::Data(db.load()?))?;
             ui.send(Message::Status(
-                "Removed from sidebar · saved articles kept".into(),
+                "Removed from sidebar · stars and history kept".into(),
             ))?;
         }
         _ => unreachable!(),

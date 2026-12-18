@@ -19,6 +19,7 @@ const BODY: Color = Color::Rgb(181, 188, 196);
 const MUTED: Color = Color::Rgb(142, 152, 164);
 const EDGE: Color = Color::Rgb(52, 59, 68);
 const BLUE: Color = Color::Rgb(101, 168, 248);
+const GOLD: Color = Color::Rgb(242, 183, 90);
 const ERROR: Color = Color::Rgb(255, 90, 114);
 
 fn feed_mark(feed: i64, name: &str) -> (char, Color) {
@@ -27,7 +28,7 @@ fn feed_mark(feed: i64, name: &str) -> (char, Color) {
         Color::Rgb(231, 125, 116),
         Color::Rgb(135, 191, 166),
         Color::Rgb(199, 161, 230),
-        Color::Rgb(242, 183, 90),
+        GOLD,
     ];
     let initial = name.chars().find(|c| c.width() == Some(1)).unwrap_or('●');
     (
@@ -50,6 +51,9 @@ fn center(r: Rect, width: u16, height: u16) -> Rect {
 }
 
 fn clip(s: &str, width: u16) -> String {
+    if width == 0 {
+        return String::new();
+    }
     if s.width() <= width as usize {
         return s.to_string();
     }
@@ -127,6 +131,14 @@ pub struct Controls {
     pub timing: Option<f64>,
     pub notice: Option<&'static str>,
     pub wrapped: Option<Wrapped>,
+}
+
+impl Controls {
+    pub fn reminder_visible(&self) -> bool {
+        self.hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::ReviewOldest))
+    }
 }
 
 pub fn render(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mut Controls) {
@@ -209,6 +221,11 @@ pub fn render(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mu
         if error_lines.is_empty() {
             let tree = state.view == View::Tree;
             let mut footer = inset(bottom, 1, 0);
+            let save = if state.current().is_some_and(|a| a.saved_at.is_some()) {
+                "Unsave"
+            } else {
+                "Save"
+            };
             let hints: &[(&str, &str)] = if tree {
                 &[
                     ("Tab", "Stories"),
@@ -220,10 +237,31 @@ pub fn render(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mu
                     ("i", "Import"),
                     ("r", "Refresh"),
                 ]
+            } else if state.holding_unsaved() {
+                &[("s", "Restore"), ("Esc", "Done"), ("Tab", "Feeds")]
+            } else if state.in_saved() && state.saved_count == 0 {
+                &[("Tab", "Feeds")]
+            } else if state.in_saved() {
+                &[
+                    ("s", save),
+                    (
+                        "o",
+                        if state.oldest_first {
+                            "Newest first"
+                        } else {
+                            "Oldest first"
+                        },
+                    ),
+                    ("Tab", "Feeds"),
+                    ("↵", "Read"),
+                    ("u", "Unread"),
+                    ("m", "Mark read"),
+                ]
             } else {
                 &[
                     ("Tab", "Feeds"),
                     ("↵", "Read"),
+                    ("s", save),
                     ("u", "Unread"),
                     ("r", "Refresh"),
                     ("m", "Mark read"),
@@ -314,6 +352,7 @@ fn shortcuts(buf: &mut Buffer, state: &mut Reader, ui: &mut Controls) {
         &[
             ("↑ ↓  k j", "Scroll"),
             ("n / p", "Next / previous"),
+            ("s", "Save / unsave"),
             ("U", "Mark unread"),
             ("f  Enter", "Read more"),
             ("b", "Open in browser"),
@@ -323,15 +362,16 @@ fn shortcuts(buf: &mut Buffer, state: &mut Reader, ui: &mut Controls) {
         ]
     } else {
         &[
-            ("Tab", "Switch panels"),
+            ("Tab  ← →", "Switch panels"),
             ("↑ ↓  k j", "Move selection"),
             ("Enter", "Open / expand"),
-            ("J / K", "Move feed or folder"),
+            ("s", "Save / unsave"),
+            ("o", "Sort Saved by age"),
             ("a / d", "Subscribe / remove"),
             ("i / e", "Import / export OPML"),
             ("u / U", "Filter / mark unread"),
             ("m", "Mark section read"),
-            ("Shift+↑↓", "Move feed or folder"),
+            ("J/K  ⇧↑↓", "Move feed or folder"),
             ("r", "Refresh feeds"),
             ("Home/End", "First / last"),
             ("PgUp/Dn", "Jump eight rows"),
@@ -439,7 +479,7 @@ fn tree(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mut Cont
         (6, " ↓ ", Action::Move(true)),
         (3, " + ", Action::Subscribe),
     ] {
-        if state.section == 0 && matches!(action, Action::Move(_)) {
+        if state.sections[state.section].id <= 0 && matches!(action, Action::Move(_)) {
             continue;
         }
         let button = Rect::new(r.right() - offset, 1, 3, 1);
@@ -481,6 +521,8 @@ fn tree(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mut Cont
                 .set_fg(if expanded { BLUE } else { BODY });
         } else if i == 0 {
             buf[(left, row.y)].set_char('▤').set_fg(BLUE);
+        } else if item.is_saved() {
+            buf[(left, row.y)].set_char('★').set_fg(GOLD);
         } else {
             let icon_area = Rect::new(left, row.y, 2, 1);
             name_x += 1;
@@ -507,9 +549,16 @@ fn tree(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mut Cont
         };
         let mut style = Style::new().fg(color);
         let mut end = row.right() - 1;
-        if item.unread > 0 {
-            style = style.bold();
-            let count = item.unread.to_string();
+        let total = if item.is_saved() {
+            state.saved_count
+        } else {
+            item.unread
+        };
+        if total > 0 {
+            if item.unread > 0 {
+                style = style.bold();
+            }
+            let count = total.to_string();
             let x = end.saturating_sub(count.len() as u16).max(name_x + 1);
             label(
                 buf,
@@ -532,18 +581,49 @@ fn tree(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mut Cont
     }
 }
 
+fn saved_reminder(buf: &mut Buffer, r: Rect, state: &Reader, ui: &mut Controls) {
+    let band = Rect::new(r.x, 2, r.width, 2);
+    buf.set_style(band, Style::new().bg(ACTIVE));
+    let mut summary = format!("{} saved", state.saved_count);
+    if state.saved_over_year > 0 {
+        summary.push_str(&format!(" · {} over a year old", state.saved_over_year));
+        if summary.width() + 2 > usize::from(r.width) {
+            summary = format!(
+                "{} saved · {} over 1 year",
+                state.saved_count, state.saved_over_year
+            );
+        }
+    }
+    label(buf, inset(line(band, 0), 1, 0), &summary, INK);
+    let mut buttons = inset(line(band, 1), 1, 0);
+    for (text, action) in [
+        ("o Review oldest", Action::ReviewOldest),
+        ("Esc Dismiss", Action::DismissReminder),
+    ] {
+        let width = text.len() as u16;
+        let button = Rect::new(buttons.x, buttons.y, width, 1);
+        label(buf, button, text, BLUE);
+        ui.hits.push((button, action));
+        buttons.x += width + 3;
+    }
+}
+
 fn list(buf: &mut Buffer, main: Rect, state: &mut Reader, pics: &mut Pictures, ui: &mut Controls) {
     let r = center(inset(main, 1, 0), 102, main.height);
     let section = &state.sections[state.section];
-    let tabs = [
-        format!(" {} Unread ", section.unread),
-        " All articles ".to_string(),
-    ];
     let mut head = inset(line(r, 1), 1, 0);
+    let tabs = if section.is_saved() && head.width < 50 {
+        [" Unread ".to_string(), " All ".to_string()]
+    } else {
+        [
+            format!(" {} Unread ", section.unread),
+            " All articles ".to_string(),
+        ]
+    };
     for (i, tab) in tabs.iter().enumerate().rev() {
         let width = (tab.len() as u16).min(head.width);
         let rect = Rect::new(head.right() - width, head.y, width, 1);
-        let style = if state.unread_only != (i == 0) {
+        let style = if state.only_unread() != (i == 0) {
             ui.hits.push((rect, Action::ToggleUnread));
             Style::new().bg(SIDE).fg(MUTED)
         } else {
@@ -553,27 +633,45 @@ fn list(buf: &mut Buffer, main: Rect, state: &mut Reader, pics: &mut Pictures, u
         head.width -= width;
     }
     head.width = head.width.saturating_sub(1);
-    label(buf, head, &section.name, Style::new().fg(INK).bold());
-    let body = Rect::new(r.x, 3, r.width, r.height - 4);
+    let title = if state.in_saved() && state.oldest_first && head.width < 20 {
+        "Saved · Oldest"
+    } else if state.in_saved() && state.oldest_first {
+        "Saved · Oldest first"
+    } else {
+        &section.name
+    };
+    label(buf, head, title, Style::new().fg(INK).bold());
+    let mut body = Rect::new(r.x, 3, r.width, r.height - 4);
+    if state.show_reminder(ui.config.saved_reminder) {
+        saved_reminder(buf, r, state, ui);
+        body.y += 2;
+        body.height -= 2;
+    }
     if state.rows.is_empty() {
+        let no_saves = state.in_saved() && state.saved_count == 0;
+        let no_feeds = !state.in_saved() && state.sections.len() <= 2;
         let msg = if state.loading {
             "Opening library…"
+        } else if no_saves {
+            "No saved stories yet"
         } else if section.error.is_some() {
             "This feed could not refresh"
-        } else if state.sections.len() == 1 {
+        } else if no_feeds {
             "Welcome to Diurnal"
         } else if state.status.starts_with("Refreshing") {
             "Checking for stories…"
-        } else if state.unread_only {
+        } else if state.only_unread() {
             "All caught up"
         } else {
             "No articles in this section"
         };
         let content = inset(body, 2, 1);
         label(buf, content, msg, Style::new().fg(INK).bold());
-        let help = if state.sections.len() == 1 {
+        let help = if no_saves {
+            "Press s on a headline or in a story to save it here."
+        } else if no_feeds {
             "a  Add a feed URL    i  Import an OPML file"
-        } else if state.unread_only {
+        } else if state.only_unread() {
             "u  Show all articles"
         } else {
             "r  Refresh feeds"
@@ -641,12 +739,26 @@ fn list(buf: &mut Buffer, main: Rect, state: &mut Reader, pics: &mut Pictures, u
             pos += 1;
         }
         let mut meta = line(copy, pos);
+        if article.saved_at.is_some() {
+            label(buf, meta, "★", GOLD);
+            meta.x += 2;
+            meta.width -= 2;
+        }
         if article.unread {
             label(buf, meta, "●", BLUE);
             meta.x += 2;
             meta.width -= 2;
         }
-        let age = format!(" · {}", crate::store::age(article.published));
+        let age = if let Some(time) = article.saved_at.filter(|_| state.in_saved()) {
+            let age = crate::store::age(time / 1000);
+            if meta.width < 16 {
+                format!(" · {age}")
+            } else {
+                format!(" · saved {age}")
+            }
+        } else {
+            format!(" · {}", crate::store::age(article.published))
+        };
         let source = clip(
             &details.feed_title,
             meta.width.saturating_sub(age.width() as u16),
@@ -708,7 +820,12 @@ fn story(buf: &mut Buffer, area: Rect, state: &mut Reader, pics: &mut Pictures, 
     paragraph(&details.title, Style::new().fg(INK).bold());
     let age = crate::store::age(article.published);
     let marker = if article.unread { "● Unread" } else { "" };
-    let byline = [marker, &details.feed_title, &details.author, &age]
+    let star = if article.saved_at.is_some() {
+        "★ Saved"
+    } else {
+        ""
+    };
+    let byline = [star, marker, &details.feed_title, &details.author, &age]
         .into_iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -882,18 +999,25 @@ fn story(buf: &mut Buffer, area: Rect, state: &mut Reader, pics: &mut Pictures, 
         label(buf, footer, message, ERROR);
     } else if !status.is_empty() {
         label(buf, footer, status, if fetching { BLUE } else { BODY });
-    } else if details.link.is_none() {
-        label(buf, footer, "Feed text only   ? Help", MUTED);
     } else {
-        let hint = if page.width < 48 && !full {
-            "f More  b Open  U Unread  ?"
-        } else if page.width < 48 {
-            "b Browser  U Unread  ? Help"
+        let save = if article.saved_at.is_some() {
+            "s Unsave"
+        } else {
+            "s Save"
+        };
+        let hint = if details.link.is_none() && page.width < 32 {
+            "Feed text  ? Help"
+        } else if details.link.is_none() {
+            "Feed text only  ? Help"
+        } else if page.width < 58 && !full {
+            "f More  b Open  ?"
+        } else if page.width < 58 {
+            "b Browser  ? Help"
         } else if full {
             "b Browser   U Mark unread   ↑↓ Scroll   ? Help"
         } else {
             "f Read more   b Browser   U Mark unread   ? Help"
         };
-        label(buf, footer, hint, MUTED);
+        label(buf, footer, &format!("{save}  {hint}"), MUTED);
     }
 }

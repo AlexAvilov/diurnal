@@ -44,6 +44,12 @@ fn config_defaults_overrides_and_errors() {
     assert!(!home.join("missing.toml").exists());
     fs::write(&config, "images = false").unwrap();
     assert!(run(&[], root).status.success());
+    for count in [0, 2, 500] {
+        fs::write(&config, format!("saved_reminder = {count}")).unwrap();
+        assert!(run(&[], root).status.success());
+    }
+    fs::write(&config, "saved_reminder = -1").unwrap();
+    assert!(!run(&[], root).status.success());
     for protocol in ["kitty", "sixel", "halfblocks"] {
         fs::write(&config, format!("image_protocol = \"{protocol}\"")).unwrap();
         let output = run(&[], root);

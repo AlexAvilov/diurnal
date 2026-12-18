@@ -7,6 +7,9 @@ pub struct Article {
     pub feed: i64,
     pub published: i64,
     pub unread: bool,
+    pub saved_at: Option<i64>,
+    // A saved story can outlive the feed's last sidebar membership.
+    pub detached: bool,
     pub details: Option<Box<Details>>,
 }
 
@@ -40,6 +43,35 @@ pub struct Section {
     pub depth: u16,
     pub expanded: Option<bool>,
     pub feeds: HashSet<i64>,
+}
+
+impl Section {
+    // Database outline IDs are positive. These two views never enter OPML.
+    pub fn pinned() -> Vec<Self> {
+        vec![
+            Self {
+                name: "Newsfeed".into(),
+                ..Self::default()
+            },
+            Self {
+                id: -1,
+                name: "Saved".into(),
+                ..Self::default()
+            },
+        ]
+    }
+
+    pub fn is_saved(&self) -> bool {
+        self.id == -1
+    }
+
+    fn includes(&self, article: &Article) -> bool {
+        if self.is_saved() {
+            article.saved_at.is_some()
+        } else {
+            !article.detached && (self.id == 0 || self.feeds.contains(&article.feed))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -79,6 +111,15 @@ pub enum Action {
     Back,
     Panel,
     ToggleUnread,
+    ToggleOldest,
+    ReviewOldest,
+    DismissReminder,
+}
+
+struct PendingSave {
+    committed: Option<i64>,
+    target: Option<i64>,
+    outstanding: usize,
 }
 
 #[derive(Default)]
@@ -89,6 +130,11 @@ pub struct Reader {
     pub rows: Vec<usize>,
     pub row: usize,
     pub unread_only: bool,
+    saved_unread_only: bool,
+    pub saved_count: usize,
+    pub saved_over_year: usize,
+    pub oldest_first: bool,
+    reminder_dismissed: bool,
     pub view: View,
     pub tree_top: usize,
     pub list_top: usize,
@@ -103,6 +149,8 @@ pub struct Reader {
     deferred: Option<Snapshot>,
     // Latest intent and number of outstanding FIFO writes for each story.
     pending_marks: HashMap<i64, (bool, usize)>,
+    pending_saves: HashMap<i64, PendingSave>,
+    last_unsaved: Option<(i64, i64)>,
     recent: std::collections::VecDeque<usize>,
     pub help_top: usize,
     loaded: HashSet<usize>,
@@ -110,12 +158,8 @@ pub struct Reader {
 
 impl Reader {
     pub fn new() -> Self {
-        let all = Section {
-            name: "Newsfeed".into(),
-            ..Section::default()
-        };
         Self {
-            sections: vec![all],
+            sections: Section::pinned(),
             loading: true,
             ..Self::default()
         }
@@ -123,10 +167,14 @@ impl Reader {
 
     pub fn update(&mut self, mut data: Snapshot) {
         // Keep the article and the set being confirmed stable during refresh.
-        if self.view == View::Reading || matches!(self.prompt, Some(('m' | 'd', _))) {
+        if self.view == View::Reading
+            || self.holding_unsaved()
+            || matches!(self.prompt, Some(('m' | 'd', _)))
+        {
             self.deferred = Some(data);
             return;
         }
+        self.deferred = None;
         self.loading = false;
         // Follow incoming headlines at the top, otherwise anchor the selected article.
         let current = self.current().filter(|_| self.row > 0).map(|a| a.id);
@@ -143,6 +191,9 @@ impl Reader {
         for article in &mut data.articles {
             if let Some(&(unread, _)) = self.pending_marks.get(&article.id) {
                 article.unread = unread;
+            }
+            if let Some(pending) = self.pending_saves.get(&article.id) {
+                article.saved_at = pending.target;
             }
         }
     }
@@ -208,6 +259,108 @@ impl Reader {
         self.rows.get(self.row).map(|&i| &self.articles[i])
     }
 
+    pub fn in_saved(&self) -> bool {
+        self.sections[self.section].is_saved()
+    }
+
+    pub fn only_unread(&self) -> bool {
+        if self.in_saved() {
+            self.saved_unread_only
+        } else {
+            self.unread_only
+        }
+    }
+
+    pub fn show_reminder(&self, threshold: usize) -> bool {
+        self.in_saved()
+            && !self.holding_unsaved()
+            && !self.reminder_dismissed
+            && !self.oldest_first
+            && threshold > 0
+            && self.saved_count >= threshold
+    }
+
+    // A held key can look like many separate presses. Leave the unstarred
+    // story under the cursor until the user moves away or presses Esc.
+    pub fn holding_unsaved(&self) -> bool {
+        self.view == View::List
+            && self.in_saved()
+            && self.current().is_some_and(|a| a.saved_at.is_none())
+    }
+
+    pub fn toggle_saved(&mut self) -> Option<(i64, Option<i64>)> {
+        let story = self.current()?;
+        let (id, committed) = (story.id, story.saved_at);
+        let pending = self.pending_saves.entry(id).or_insert(PendingSave {
+            committed,
+            target: committed,
+            outstanding: 0,
+        });
+        let target = if let Some(stamp) = pending.target {
+            self.last_unsaved = Some((id, stamp));
+            None
+        } else {
+            let previous = self.last_unsaved.take().filter(|&(key, _)| key == id);
+            Some(previous.map_or_else(crate::store::now_millis, |(_, stamp)| stamp))
+        };
+        pending.target = target;
+        pending.outstanding += 1;
+        self.apply_save(id, target);
+        Some((id, target))
+    }
+
+    // Return true when the UI needs a fresh snapshot from the worker.
+    pub fn finish_save(&mut self, id: i64, result: anyhow::Result<Option<i64>>) -> bool {
+        let Some(pending) = self.pending_saves.get_mut(&id) else {
+            return false;
+        };
+        let failed = result.is_err();
+        match result {
+            Ok(stamp) => pending.committed = stamp,
+            Err(err) => self.input_error = Some(crate::parse::diagnostic(&err)),
+        }
+        pending.outstanding -= 1;
+        if pending.outstanding > 0 {
+            return failed;
+        }
+        let saved_at = pending.committed;
+        self.pending_saves.remove(&id);
+        self.apply_save(id, saved_at) || failed
+    }
+
+    fn apply_save(&mut self, id: i64, saved_at: Option<i64>) -> bool {
+        let held = self.holding_unsaved();
+        // A refresh may have finished before this write while a story was open.
+        // Another window can unsubscribe while we read. The refresh then
+        // omits the story, but saving it makes it part of the library again.
+        let mut reload = false;
+        if let Some(snapshot) = &mut self.deferred {
+            if let Some(a) = snapshot.articles.iter_mut().find(|a| a.id == id) {
+                a.saved_at = saved_at;
+            } else {
+                reload = saved_at.is_some();
+            }
+        }
+        if let Some(a) = self.articles.iter_mut().find(|a| a.id == id) {
+            if a.saved_at == saved_at {
+                return reload;
+            }
+            a.saved_at = saved_at;
+            self.counts();
+            if self.in_saved() && self.view != View::Reading && !self.holding_unsaved() {
+                let current = self.current().map(|a| a.id);
+                self.filter();
+                if held && !reload {
+                    self.resume_updates();
+                }
+                self.restore_row(current);
+            }
+        } else {
+            reload = saved_at.is_some();
+        }
+        reload
+    }
+
     pub fn folder(&self) -> &Section {
         let section = &self.sections[self.section];
         if section.expanded.is_some() {
@@ -219,16 +372,34 @@ impl Reader {
 
     fn counts(&mut self) {
         let mut totals = HashMap::<i64, usize>::new();
-        for a in self.articles.iter().filter(|a| a.unread) {
-            *totals.entry(a.feed).or_default() += 1;
+        let mut saved_unread = 0;
+        let cutoff = (crate::store::now() - 365 * 86400) * 1000;
+        self.saved_count = 0;
+        self.saved_over_year = 0;
+        for a in &self.articles {
+            if let Some(time) = a.saved_at {
+                self.saved_count += 1;
+                self.saved_over_year += usize::from(time < cutoff);
+                saved_unread += usize::from(a.unread);
+            }
+            if a.unread && !a.detached {
+                *totals.entry(a.feed).or_default() += 1;
+            }
         }
         self.sections[0].unread = totals.values().sum();
         for s in &mut self.sections[1..] {
-            s.unread = s.feeds.iter().filter_map(|f| totals.get(f)).sum();
+            s.unread = if s.is_saved() {
+                saved_unread
+            } else {
+                s.feeds.iter().filter_map(|f| totals.get(f)).sum()
+            };
         }
     }
 
     pub fn mark(&mut self, section: bool) -> Vec<i64> {
+        if section && self.holding_unsaved() {
+            self.filter();
+        }
         let mut ids = vec![];
         let rows = if section {
             self.rows.as_slice()
@@ -248,9 +419,9 @@ impl Reader {
             self.counts();
             self.filter();
         } else if !ids.is_empty() {
-            let feed = self.articles[self.rows[self.row]].feed;
-            for (i, s) in self.sections.iter_mut().enumerate() {
-                if i == 0 || s.feeds.contains(&feed) {
+            let article = &self.articles[self.rows[self.row]];
+            for s in &mut self.sections {
+                if s.includes(article) {
                     s.unread = s.unread.saturating_sub(1);
                 }
             }
@@ -266,8 +437,8 @@ impl Reader {
         a.unread = true;
         let pending = self.pending_marks.entry(a.id).or_default();
         *pending = (true, pending.1 + 1);
-        for (i, s) in self.sections.iter_mut().enumerate() {
-            if i == 0 || s.feeds.contains(&a.feed) {
+        for s in &mut self.sections {
+            if s.includes(a) {
                 s.unread += 1;
             }
         }
@@ -289,16 +460,23 @@ impl Reader {
     }
 
     fn filter(&mut self) {
-        let feeds = &self.sections[self.section].feeds;
+        let section = &self.sections[self.section];
+        let unread_only = self.only_unread();
         self.rows = self
             .articles
             .iter()
             .enumerate()
-            .filter_map(|(i, a)| {
-                ((self.section == 0 || feeds.contains(&a.feed)) && (!self.unread_only || a.unread))
-                    .then_some(i)
-            })
+            .filter_map(|(i, a)| (section.includes(a) && (!unread_only || a.unread)).then_some(i))
             .collect();
+        if section.is_saved() {
+            self.rows.sort_unstable_by_key(|&i| {
+                let a = &self.articles[i];
+                (a.saved_at, a.id)
+            });
+            if !self.oldest_first {
+                self.rows.reverse();
+            }
+        }
         self.row = self.row.min(self.rows.len().saturating_sub(1));
     }
 
@@ -328,9 +506,10 @@ impl Reader {
         let margin = radius + 16;
         let page = self.row.saturating_sub(margin)..(self.row + margin + 1).min(self.rows.len());
         let keys = &self.rows[page];
-        // Filtered indices are sorted in the same order as the article index.
+        // Saved is ordered by save time, independent of the publication index.
+        let keep: HashSet<_> = keys.iter().copied().collect();
         self.loaded.retain(|&i| {
-            if keys.binary_search(&i).is_ok() {
+            if keep.contains(&i) {
                 return true;
             }
             self.articles[i].details = None;
@@ -389,6 +568,7 @@ impl Reader {
     pub fn act(&mut self, action: Action) {
         use Action::*;
         use View::*;
+        let held = self.holding_unsaved();
         match action {
             Panel if matches!(self.view, List | Tree) => {
                 self.view = if self.view == Tree { List } else { Tree };
@@ -403,7 +583,23 @@ impl Reader {
                 }
             }
             ToggleUnread => {
-                self.unread_only = !self.unread_only;
+                if self.in_saved() {
+                    self.saved_unread_only = !self.saved_unread_only;
+                } else {
+                    self.unread_only = !self.unread_only;
+                }
+                self.select(self.section);
+                self.view = List;
+            }
+            DismissReminder => self.reminder_dismissed = true,
+            ToggleOldest | ReviewOldest if self.in_saved() && self.saved_count > 0 => {
+                if matches!(action, ReviewOldest) {
+                    self.reminder_dismissed = true;
+                    self.saved_unread_only = false;
+                    self.oldest_first = true;
+                } else {
+                    self.oldest_first = !self.oldest_first;
+                }
                 self.select(self.section);
                 self.view = List;
             }
@@ -432,25 +628,31 @@ impl Reader {
             Back => {
                 // Read stories disappear together on exit. Follow the next unread
                 // story by id rather than reusing a position in the old list.
-                let next = if self.view == Reading && self.unread_only {
+                let next = if self.view == Reading && (self.only_unread() || self.in_saved()) {
                     self.rows
                         .iter()
                         .skip(self.row)
                         .map(|&i| &self.articles[i])
-                        .find(|a| a.unread)
+                        .find(|a| {
+                            self.sections[self.section].includes(a)
+                                && (!self.only_unread() || a.unread)
+                        })
                         .map(|a| a.id)
                 } else {
                     None
                 };
                 self.view = List;
-                if self.deferred.is_some() {
-                    self.resume_updates();
-                } else {
-                    self.filter();
-                }
+                self.filter();
+                self.resume_updates();
                 self.restore_row(next);
             }
             _ => {}
+        }
+        if held && self.view != Reading && !self.holding_unsaved() {
+            let next = self.current().map(|a| a.id);
+            self.filter();
+            self.resume_updates();
+            self.restore_row(next);
         }
     }
 }

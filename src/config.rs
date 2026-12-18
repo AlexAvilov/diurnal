@@ -22,6 +22,7 @@ pub enum ImageProtocol {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub unread_only: bool,
+    pub saved_reminder: usize,
     pub preview_lines: u16,
     pub images: bool,
     pub image_protocol: Option<ImageProtocol>,
@@ -31,6 +32,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             unread_only: false,
+            saved_reminder: 200,
             preview_lines: 10,
             images: true,
             image_protocol: None,

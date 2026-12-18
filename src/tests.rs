@@ -104,21 +104,21 @@ fn nested_opml_preserves_multiple_memberships_and_read_state() -> Result<()> {
     db.save(source.id, response())?;
     let mut reader = Reader::new();
     reader.update(db.load()?);
-    assert_eq!(reader.sections[2].name, "Tech & Design");
-    assert_eq!(reader.sections[3].depth, 2);
-    assert_eq!(reader.visible(), [0, 1, 4, 6]);
+    assert_eq!(reader.sections[3].name, "Tech & Design");
+    assert_eq!(reader.sections[4].depth, 2);
+    assert_eq!(reader.visible(), [0, 1, 2, 5, 7]);
     assert_eq!(reader.sections[0].unread, 3);
-    reader.act(Action::Section(1));
     reader.act(Action::Section(2));
-    assert_eq!(reader.visible(), [0, 1, 2, 3, 4, 6]);
     reader.act(Action::Section(3));
+    assert_eq!(reader.visible(), [0, 1, 2, 3, 4, 5, 7]);
+    reader.act(Action::Section(4));
     reader.act(Action::ToggleUnread);
     reader.act(Action::Open);
     assert!(reader.view == View::Reading);
     db.mark(&reader.mark(false))?;
     reader.act(Action::Back);
     assert_eq!(reader.rows.len(), 2);
-    assert_eq!(reader.sections[4].unread, 2);
+    assert_eq!(reader.sections[5].unread, 2);
     db.save(source.id, response())?;
     db.failure(source.id, "HTTP 404", 0)?;
     drop(db);
@@ -126,7 +126,7 @@ fn nested_opml_preserves_multiple_memberships_and_read_state() -> Result<()> {
     let data = db.load()?;
     assert_eq!(data.articles.len(), 3);
     assert!(!data.articles[0].unread);
-    assert_eq!(data.sections[3].error.as_deref(), Some("HTTP 404"));
+    assert_eq!(data.sections[4].error.as_deref(), Some("HTTP 404"));
     reader.update(data);
     db.mark(&reader.mark(true))?;
     assert_eq!(reader.sections[0].unread, 0);
@@ -148,7 +148,7 @@ fn nested_opml_preserves_multiple_memberships_and_read_state() -> Result<()> {
             .as_deref(),
         Some("e1")
     );
-    assert!(db.load()?.sections[3].error.is_none());
+    assert!(db.load()?.sections[4].error.is_none());
     assert!(parse::opml("<opml><body><outline xmlUrl='file:///etc'/></body></opml>").is_err());
     Ok(())
 }
@@ -356,7 +356,7 @@ fn large_feed_keeps_selection_and_read_marks_through_refresh() -> Result<()> {
     let mut state = Reader::new();
     state.update(db.load()?);
     assert_eq!(state.sections[0].unread, 1500);
-    assert_eq!(state.sections[1].unread, 1500);
+    assert_eq!(state.sections[2].unread, 1500);
     assert!(state.articles.iter().all(|a| a.details.is_none()));
     state.prepare_page(&db, 32)?;
     let first = state.articles[0].details.as_ref().unwrap();
@@ -396,7 +396,7 @@ fn resize_empty_tree_and_article_views() -> Result<()> {
     let db = Store::open(std::path::Path::new(":memory:"))?;
     db.import(&parse::opml(OPML)?.outlines)?;
     let mut data = db.load()?;
-    data.sections[1].error = Some("HTTP 503".into());
+    data.sections[2].error = Some("HTTP 503".into());
     data.articles.push(model::Article {
         feed: 1,
         id: 1,
@@ -412,7 +412,7 @@ fn resize_empty_tree_and_article_views() -> Result<()> {
         match screen {
             1 => {
                 state.update(std::mem::take(&mut data));
-                state.act(Action::Section(1));
+                state.act(Action::Section(2));
             }
             2 => state.act(Action::Panel),
             3 => state.act(Action::Open),
@@ -446,7 +446,7 @@ fn confirming_mark_read_focuses_the_same_section_then_steps_in_the_tree() -> Res
     let db = Store::open(std::path::Path::new(":memory:"))?;
     db.import(&parse::opml(OPML)?.outlines)?;
     let (tx, rx) = unbounded();
-    for section in [0, 1, 3] {
+    for section in [0, 2, 4] {
         let mut data = db.load()?;
         data.articles.push(model::Article {
             id: 42,
@@ -456,13 +456,13 @@ fn confirming_mark_read_focuses_the_same_section_then_steps_in_the_tree() -> Res
         });
         let mut reader = Reader::new();
         reader.update(data);
-        reader.act(Action::Section(1));
         reader.act(Action::Section(2));
+        reader.act(Action::Section(3));
         reader.act(Action::Step(1));
         if section == 0 {
             reader.act(Action::Section(0));
         }
-        if section == 1 {
+        if section == 2 {
             reader.act(Action::Step(-2));
         }
         reader.act(Action::ToggleUnread);
@@ -522,10 +522,7 @@ fn in_app_import_reports_path_and_cause_even_on_a_broken_feed() -> Result<()> {
 
 fn headlines(first: i64) -> model::Snapshot {
     model::Snapshot {
-        sections: vec![model::Section {
-            name: "Newsfeed".into(),
-            ..Default::default()
-        }],
+        sections: model::Section::pinned(),
         articles: (first..=5)
             .map(|id| model::Article {
                 id,
@@ -537,6 +534,7 @@ fn headlines(first: i64) -> model::Snapshot {
                 })),
                 published: store::now() - 240,
                 unread: true,
+                ..Default::default()
             })
             .collect(),
     }
@@ -615,9 +613,9 @@ fn sidebar_reorders_siblings_and_preserves_nested_folders_across_imports() -> Re
     db.import(&outlines)?;
     let mut reader = Reader::new();
     reader.update(db.load()?);
-    reader.act(Action::Section(1));
-    let work = reader.sections[1].id;
-    let tech = reader.sections[2].id;
+    reader.act(Action::Section(2));
+    let work = reader.sections[2].id;
+    let tech = reader.sections[3].id;
     assert!(db.move_outline(work, false)?.is_none());
     assert!(db.move_outline(tech, true)?.is_none());
     reader.replace_tree(db.move_outline(work, true)?.unwrap());
@@ -639,6 +637,7 @@ fn sidebar_reorders_siblings_and_preserves_nested_folders_across_imports() -> Re
         names,
         [
             "Newsfeed",
+            "Saved",
             "Other",
             "Same",
             "Work",
@@ -648,7 +647,7 @@ fn sidebar_reorders_siblings_and_preserves_nested_folders_across_imports() -> Re
             "Loose"
         ]
     );
-    assert_eq!(sections[6].parent, Some(5));
+    assert_eq!(sections[7].parent, Some(6));
     Ok(())
 }
 
@@ -670,9 +669,9 @@ fn removing_last_membership_stops_refresh_and_preserves_archived_read_marks() ->
     )?;
     let data = db.load()?;
     db.mark(&[data.articles[0].id])?;
-    db.unsubscribe(data.sections[3].id)?;
+    db.unsubscribe(data.sections[4].id)?;
     assert_eq!(db.load()?.articles.len(), 3);
-    db.unsubscribe(data.sections[5].id)?;
+    db.unsubscribe(data.sections[6].id)?;
     assert!(db.load()?.articles.is_empty());
     assert!(!db.sources(true)?.iter().any(|s| s.id == feed.id));
     assert_eq!(db.import(&outlines)?, 1);
@@ -687,7 +686,7 @@ fn subscribe_retains_invalid_url_and_adds_to_selected_folder() -> Result<()> {
     db.import(&parse::opml(OPML)?.outlines)?;
     let mut reader = Reader::new();
     reader.update(db.load()?);
-    reader.act(Action::Section(1));
+    reader.act(Action::Section(2));
     let (tx, rx) = unbounded();
     reader.prompt = Some(('a', "invalid".into()));
     let enter = || Event::Key(KeyCode::Enter.into());
@@ -716,7 +715,7 @@ fn subscribe_retains_invalid_url_and_adds_to_selected_folder() -> Result<()> {
     )?;
     prompt(&mut reader, enter(), &tx)?;
     assert!(matches!(rx.try_recv(), Ok(Command::Add(url, parent))
-        if url == "https://news.example/rss" && parent == reader.sections[1].id));
+        if url == "https://news.example/rss" && parent == reader.sections[2].id));
     assert!(reader.prompt.is_none() && reader.input_error.is_none());
     Ok(())
 }
@@ -796,6 +795,7 @@ fn fresh_interactive_library_gets_starters_once() -> Result<()> {
         names,
         [
             "Newsfeed",
+            "Saved",
             "BBC World",
             "Technology",
             "Ars Technica",
@@ -805,14 +805,14 @@ fn fresh_interactive_library_gets_starters_once() -> Result<()> {
             "NASA Images"
         ]
     );
-    assert_eq!(sections[2].feeds.len(), 2);
-    assert_eq!(sections[5].feeds.len(), 2);
-    assert_eq!(sections[4].parent, Some(2));
-    assert_eq!(sections[7].parent, Some(5));
+    assert_eq!(sections[3].feeds.len(), 2);
+    assert_eq!(sections[6].feeds.len(), 2);
+    assert_eq!(sections[5].parent, Some(3));
+    assert_eq!(sections[8].parent, Some(6));
     let feeds = db.sources(false)?;
     assert_eq!(feeds.len(), 5);
     assert!(feeds.iter().all(|s| s.url.starts_with("https://")));
-    for s in sections.iter().skip(1).filter(|s| s.expanded.is_none()) {
+    for s in sections.iter().skip(2).filter(|s| s.expanded.is_none()) {
         db.unsubscribe(s.id)?;
     }
     drop(db);
@@ -846,7 +846,7 @@ fn shifted_arrows_reorder_after_clicking_a_feed_without_stepping_through_stories
         ..Default::default()
     });
     reader.update(data);
-    reader.act(Action::Section(1));
+    reader.act(Action::Section(2));
     assert!(reader.view == View::List);
     for view in [reader.view, View::Tree] {
         for (code, down) in [(KeyCode::Down, true), (KeyCode::Up, false)] {
@@ -877,8 +877,8 @@ fn mixed_opml_exports_only_active_feeds_in_sidebar_order() -> Result<()> {
     assert_eq!(batch.skipped, 2);
     assert_eq!(db.import(&batch.outlines)?, 2);
     let tree = db.load()?.sections;
-    db.move_outline(tree[1].id, true)?;
-    db.unsubscribe(tree[6].id)?;
+    db.move_outline(tree[2].id, true)?;
+    db.unsubscribe(tree[7].id)?;
     let file = dir.path().join("backup.opml");
     db.export(&file)?;
     let text = fs::read_to_string(&file)?;
@@ -899,12 +899,12 @@ fn mixed_opml_exports_only_active_feeds_in_sidebar_order() -> Result<()> {
         "https://example.org/feed?a=1&b=2"
     );
     let sections = copy.load()?.sections;
-    assert_eq!(sections[1].name, "Other");
-    assert_eq!(sections[3].name, "Work");
-    assert_eq!(sections[4].name, "Tech & Design");
-    assert_eq!(sections[5].name, "A \"daily\" & <news>");
-    assert_eq!(sections[5].depth, 2);
-    assert_eq!(sections[5].feeds, sections[2].feeds);
+    assert_eq!(sections[2].name, "Other");
+    assert_eq!(sections[4].name, "Work");
+    assert_eq!(sections[5].name, "Tech & Design");
+    assert_eq!(sections[6].name, "A \"daily\" & <news>");
+    assert_eq!(sections[6].depth, 2);
+    assert_eq!(sections[6].feeds, sections[3].feeds);
     Ok(())
 }
 
@@ -932,7 +932,7 @@ fn undo_read_survives_deferred_refresh_and_reopen_in_all_folders() -> Result<()>
     let ids = reader.mark(false);
     db.mark(&ids)?;
     reader.update(db.load()?);
-    assert_eq!(reader.sections[4].unread, 2);
+    assert_eq!(reader.sections[5].unread, 2);
     let id = reader.mark_unread().unwrap();
     assert_eq!(ids, [id]);
     assert!(reader.mark_unread().is_none());
@@ -940,7 +940,7 @@ fn undo_read_survives_deferred_refresh_and_reopen_in_all_folders() -> Result<()>
     reader.act(Action::Back);
     assert_eq!(reader.current().unwrap().id, id);
     assert_eq!(reader.rows.len(), 3);
-    for i in [0, 1, 2, 3, 4, 5] {
+    for i in [0, 2, 3, 4, 5, 6] {
         assert_eq!(reader.sections[i].unread, 3);
     }
     db.save(feed.id, response()?)?;
@@ -1035,6 +1035,241 @@ fn history_keeps_unread_and_five_hundred_reads_per_feed_without_resurfacing_old_
         );
     }
     Ok(())
+}
+
+#[test]
+fn saved_survives_cleanup_refresh_and_unsubscribe_until_explicitly_removed() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("library");
+    let db = Store::open(&path)?;
+    db.import(&[parse::Outline::Feed(
+        "Work".into(),
+        "https://example.org/feed".into(),
+    )])?;
+    let feed = db.sources(true)?[0].id;
+    let batch = || Refresh {
+        parsed: Some(parse::Parsed {
+            entries: (0..502)
+                .map(|n| parse::Item {
+                    key: n.to_string(),
+                    published: Some(n),
+                    excerpt: format!("Story {n}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }),
+        etag: None,
+        modified: None,
+        delay: 900,
+    };
+    db.save(feed, batch())?;
+    let data = db.load()?;
+    let ids: Vec<_> = data.articles.iter().map(|a| a.id).collect();
+    let oldest = ids[501];
+    let stamp = db.set_saved(oldest, Some(123))?.unwrap();
+    assert_eq!(db.set_saved(oldest, Some(124))?, Some(stamp));
+    db.mark(&ids)?;
+    db.trim_history()?;
+    assert!(db.set_saved(ids[500], Some(125)).is_err());
+    db.save(feed, batch())?;
+    assert_eq!(db.load()?.articles.len(), 501);
+    db.unsubscribe(data.sections[2].id)?;
+    drop(db);
+    let db = Store::open(&path)?;
+    assert!(db.sources(true)?.is_empty());
+    assert_eq!(db.active_count()?, 1);
+    assert_eq!(db.excerpt(oldest)?.as_deref(), Some("Story 0"));
+    let mut reader = Reader::new();
+    reader.update(db.load()?);
+    assert!(reader.rows.is_empty());
+    reader.act(Action::Section(1));
+    assert_eq!(reader.current().unwrap().saved_at, Some(stamp));
+    assert!(!reader.current().unwrap().unread);
+    assert_eq!(reader.mark_unread(), Some(oldest));
+    assert_eq!(reader.sections[0].unread, 0);
+    assert_eq!(reader.sections[1].unread, 1);
+    db.mark_unread(oldest)?;
+    reader.acknowledge(&[oldest]);
+    db.import(&[parse::Outline::Folder(
+        "Reading".into(),
+        vec![parse::Outline::Feed(
+            "Work".into(),
+            "https://example.org/feed".into(),
+        )],
+    )])?;
+    reader.update(db.load()?);
+    reader.act(Action::Section(2));
+    assert_eq!(reader.sections[0].unread, 1);
+    assert_eq!(reader.sections[2].unread, 1);
+    assert_eq!(
+        reader.articles[*reader.rows.last().unwrap()].saved_at,
+        Some(stamp)
+    );
+    db.mark(&[oldest])?;
+    db.unsubscribe(reader.sections[3].id)?;
+    assert!(db.set_saved(oldest, None)?.is_none());
+    assert_eq!(db.active_count()?, 0);
+    db.trim_history()?;
+    assert!(db.excerpt(oldest)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn marking_saved_read_leaves_other_stories_alone() {
+    let mut reader = Reader::new();
+    let mut data = headlines(1);
+    data.articles[0].saved_at = Some(101);
+    data.articles[2].saved_at = Some(103);
+    reader.update(data);
+    reader.act(Action::Section(1));
+    assert_eq!(reader.mark(true), vec![3, 1]);
+    assert_eq!(reader.saved_count, 2);
+    assert_eq!(reader.sections[1].unread, 0);
+    assert_eq!(reader.sections[0].unread, 3);
+    reader.act(Action::Section(0));
+    reader.act(Action::ToggleUnread);
+    assert_eq!(reader.rows, [1, 3, 4]);
+}
+
+#[test]
+fn save_toggles_follow_queued_intent_and_recover_after_errors() {
+    let mut reader = Reader::new();
+    reader.update(headlines(1));
+    reader.act(Action::Section(1));
+    reader.act(Action::ToggleOldest);
+    assert!(!reader.oldest_first);
+    reader.act(Action::Section(0));
+    assert!(matches!(reader.toggle_saved(), Some((1, Some(_)))));
+    reader.update(headlines(1));
+    assert_eq!(reader.saved_count, 1);
+    assert_eq!(reader.toggle_saved(), Some((1, None)));
+    reader.finish_save(1, Ok(Some(101)));
+    assert!(matches!(reader.toggle_saved(), Some((1, Some(_)))));
+    reader.finish_save(1, Ok(None));
+    assert!(reader.finish_save(1, Err(anyhow::anyhow!("write failed"))));
+    assert_eq!(reader.saved_count, 0);
+    assert!(reader.input_error.is_some());
+    assert!(matches!(reader.toggle_saved(), Some((1, Some(_)))));
+    reader.finish_save(1, Ok(Some(102)));
+    assert_eq!(reader.saved_count, 1);
+    reader.act(Action::Step(1));
+    assert!(matches!(reader.toggle_saved(), Some((2, Some(_)))));
+    reader.finish_save(2, Ok(Some(103)));
+    reader.act(Action::Section(1));
+    assert!(reader.show_reminder(2));
+    for _ in 0..8 {
+        assert_eq!(reader.toggle_saved(), Some((2, None)));
+        reader.finish_save(2, Ok(None));
+        assert!(reader.holding_unsaved());
+        assert_eq!(reader.toggle_saved(), Some((2, Some(103))));
+        reader.finish_save(2, Ok(Some(103)));
+    }
+    assert_eq!(reader.toggle_saved(), Some((2, None)));
+    reader.finish_save(2, Ok(None));
+    assert_eq!(reader.saved_count, 1);
+    assert_eq!(reader.current().unwrap().id, 2);
+    reader.act(Action::Step(1));
+    assert_eq!(reader.rows.len(), 1);
+    assert_eq!(reader.toggle_saved(), Some((1, None)));
+    assert!(reader.finish_save(1, Err(anyhow::anyhow!("write failed"))));
+    assert_eq!(reader.current().unwrap().saved_at, Some(102));
+}
+
+#[test]
+fn saves_and_unsaves_survive_deferred_refresh_and_keep_the_open_story() {
+    let mut reader = Reader::new();
+    reader.update(headlines(1));
+    reader.act(Action::Open);
+    reader.update(headlines(1));
+    assert!(matches!(reader.toggle_saved(), Some((1, Some(_)))));
+    reader.finish_save(1, Ok(Some(101)));
+    reader.act(Action::Back);
+    assert!(reader.current().unwrap().unread);
+    reader.act(Action::Section(1));
+    assert_eq!(reader.saved_count, 1);
+    reader.act(Action::Open);
+    let mut old = headlines(1);
+    old.articles[0].saved_at = Some(101);
+    reader.update(old);
+    assert_eq!(reader.toggle_saved(), Some((1, None)));
+    reader.finish_save(1, Ok(None));
+    assert_eq!(reader.current().unwrap().id, 1);
+    reader.act(Action::Back);
+    assert!(reader.rows.is_empty());
+    assert_eq!(reader.saved_count, 0);
+    assert_eq!(reader.sections[0].unread, 5);
+}
+
+#[test]
+fn saved_reminder_is_optional_and_can_review_oldest_or_dismiss() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let mut reader = Reader::new();
+    let mut ui = Controls::default();
+    let mut pics = Pictures::new(PathBuf::new(), Default::default());
+    let now = store::now() * 1000;
+    let mut data = headlines(1);
+    data.articles = (1..=201)
+        .map(|id| model::Article {
+            id,
+            published: id,
+            unread: id % 2 == 0,
+            saved_at: (id < 200).then_some(now - id * 1000),
+            ..Default::default()
+        })
+        .collect();
+    reader.update(data);
+    reader.unread_only = true;
+    assert_eq!(ui.config.saved_reminder, 200);
+    reader.act(Action::Section(1));
+    assert_eq!(reader.rows.len(), 199);
+    assert!(!reader.show_reminder(200));
+    reader.act(Action::ToggleUnread);
+    reader.act(Action::ToggleOldest);
+    assert!(reader.only_unread());
+    assert_eq!(reader.rows.len(), 99);
+    reader.act(Action::ToggleOldest);
+    reader.act(Action::ToggleUnread);
+    reader.act(Action::Section(0));
+    reader.act(Action::Step(isize::MAX));
+    assert!(matches!(reader.toggle_saved(), Some((200, Some(_)))));
+    reader.finish_save(200, Ok(Some(now - 366 * 86400 * 1000)));
+    reader.act(Action::Section(1));
+    assert!(reader.show_reminder(200));
+    assert!(!reader.show_reminder(201));
+    assert!(!reader.show_reminder(0));
+    assert_eq!(reader.current().unwrap().id, 1);
+    for (w, h) in [(34, 12), (72, 12), (100, 32)] {
+        let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+        ui::render(&mut buf, &mut reader, &mut pics, &mut ui);
+        let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Saved"));
+        assert!(text.contains("200 saved · 1 over a year old"));
+        assert!(text.contains("Review oldest") && text.contains("Esc Dismiss"));
+        assert!(ui.reminder_visible());
+        assert!(
+            ui.hits
+                .iter()
+                .any(|(r, a)| r.right() <= w && matches!(a, Action::DismissReminder))
+        );
+    }
+    reader.act(Action::DismissReminder);
+    reader.act(Action::Section(0));
+    assert!(reader.only_unread());
+    assert!(!reader.show_reminder(1));
+    reader.act(Action::Section(1));
+    assert!(!reader.show_reminder(200));
+    reader.act(Action::Section(0));
+    reader.act(Action::ToggleUnread);
+    reader.act(Action::Step(isize::MAX));
+    assert!(matches!(reader.toggle_saved(), Some((201, Some(_)))));
+    reader.finish_save(201, Ok(Some(now)));
+    reader.act(Action::Section(1));
+    assert_eq!(reader.rows.len(), 201);
+    reader.act(Action::ToggleOldest);
+    assert_eq!(reader.current().unwrap().id, 200);
+    reader.act(Action::ToggleOldest);
+    assert_eq!(reader.current().unwrap().id, 201);
 }
 
 #[test]
@@ -1194,7 +1429,9 @@ fn old_library_upgrade_preserves_membership_order_history_and_permissions() -> R
             );
         }
         assert_eq!(db.excerpt(81)?.as_deref(), Some("body"));
-        assert!(!db.load()?.articles[0].unread);
+        let data = db.load()?;
+        assert!(!data.articles[0].unread);
+        assert!(data.articles[0].saved_at.is_none());
         assert!(db.sources(true)?.is_empty());
         assert!(db.retry_notice()?.contains("publisher hold"));
         for sql in [

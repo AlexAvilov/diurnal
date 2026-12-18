@@ -97,12 +97,14 @@ def check(case, root, url):
                XDG_CACHE_HOME=str(root / 'cache'))
     config = root / 'config/diurnal/config.toml'
     config.parent.mkdir(parents=True)
-    config.write_text('image_protocol = "halfblocks"\n')
+    config.write_text('image_protocol = "halfblocks"\nsaved_reminder = 2\n')
     subprocess.run([BINARY, '--refresh-only'], env=env, check=True, stdout=subprocess.PIPE)
     db = sqlite3.connect(root / 'data/diurnal/diurnal.sqlite3')
     db.executemany('insert into feeds(id,url,title,next_fetch) values(?,?,?,9999999999)',
                    [(1, url + '/feed', 'Old feed'), (2, url + '/other', 'Other feed')])
     db.execute("insert into outlines(parent,feed,title) values(0,1,'Old feed')")
+    if case == 'saved-after-unsubscribe':
+        db.execute("insert into outlines(parent,feed,title) values(0,2,'Other feed')")
     db.executemany("""insert into articles(feed,uid,title,author,published,snippet,excerpt)
         values(1,?,?,'Test',?,'Text','Text')""",
                    ((str(i), 'Headline %04d' % i, 1500000000 - i) for i in range(501)))
@@ -118,9 +120,64 @@ def check(case, root, url):
     try:
         if a.child.poll() is not None or b.child.poll() is not None:
             raise RuntimeError('Two live windows required for this specific test')
+        if case in ('saved-move', 'saved-wheel'):
+            a.send(b's\tj\rs')
+            a.send(b'r')
+            wait_for("select count(*) from articles where title='Fresh update'", [(1,)])
+            # Both paths leave an unstarred row and reveal the deferred refresh.
+            keys = b'Jk' if case == 'saved-move' else b'\x1b[<64;3;5M'
+            a.expect(b'Fresh update', keys)
+            return True
+        if case == 'saved-after-unsubscribe':
+            a.expect(b'Feed text only', b'\r')
+            b.send(b'\tjjdy')
+            wait_for('select feed from outlines', [(2,)])
+            # A refresh drops the open story from the deferred snapshot.
+            a.send(b'r')
+            wait_for('select count(*) from articles where feed=2', [(1,)])
+            a.send(b's')
+            wait_for('select uid from articles where saved_at is not null', [('0',)])
+            a.send(b'\x1b')
+            a.expect(b'Headline', b'\tj\r')
+            a.expect(b'Feed text only', b'\r')
+            return a.child.poll() is None
+        if case == 'saved':
+            stars = 'select uid,unread from articles where saved_at is not null order by saved_at'
+            a.expect(b'Unsave', b's')
+            wait_for(stars, [('0', 1)])
+            a.expect(b'Feed text only', b'j\r')
+            a.expect('★'.encode(), b's')
+            wait_for(stars, [('0', 1), ('1', 0)])
+            a.send(b'\x1b')
+            a.expect(b'Review oldest', b'\tj\r')
+            a.send(b'\x1b')
+            a.send(b'\tk\r')
+            a.send(b'jjs')
+            wait_for(stars, [('0', 1), ('1', 0), ('2', 1)])
+            assert b'Review oldest' not in a.send(b'\tj\r')
+            b.close()
+            b = Reader(env)
+            b.expect(b'Review oldest', b'\tj\r')
+            # Esc must clear the unstarred row before the worker can reply.
+            # When it does, the reminder for the two remaining stars returns.
+            db.execute('begin immediate')
+            try:
+                assert b'Review oldest' in b.send(b's\x1b', timeout=.3)
+            finally:
+                db.rollback()
+            wait_for(stars, [('0', 1), ('1', 0)])
+            original = db.execute('select uid,saved_at from articles where saved_at is not null order by uid').fetchall()
+            b.send(b'os')
+            wait_for(stars, [('1', 0)])
+            # A held key must never strip stars from successive rows.
+            b.send(b's' * 15)
+            wait_for('select uid,saved_at from articles where saved_at is not null order by uid', original)
+            b.send(b'sj')
+            wait_for(stars, [('1', 0)])
+            return True
         if case == 'subscription':
-            a.expect(b'Remove feed', b'\tjd')
-            b.send(b'\tjdy')
+            a.expect(b'Remove feed', b'\tjjd')
+            b.send(b'\tjjdy')
             wait_for('select feed from outlines', [])
             b.send(b'a' + (url + '/other').encode() + b'\r')
             membership = 'select feed from outlines'
@@ -138,7 +195,7 @@ def check(case, root, url):
             result.check_returncode()
             saved = "select unread from articles where title='Fresh update'"
             assert db.execute(saved).fetchone() == (1,)
-        output = a.expect(b'removed from saved history', b'\r')
+        output = a.expect(b'no longer in your library', b'\r')
         if case == 'replacement':
             return db.execute(saved).fetchone() == (1,) and b'Unexpected different story' not in output
         return True
@@ -208,7 +265,8 @@ if __name__ == '__main__':
     with HTTPServer(('127.0.0.1', 0), Feed) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            for case in ['removed', 'replacement', 'subscription']:
+            for case in ['removed', 'replacement', 'subscription', 'saved',
+                         'saved-after-unsubscribe', 'saved-move', 'saved-wheel']:
                 with tempfile.TemporaryDirectory() as directory:
                     ok = check(case, Path(directory), 'http://127.0.0.1:%d' % server.server_port)
                     print(case, 'PASS' if ok else 'FAIL', flush=True)

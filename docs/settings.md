@@ -4,13 +4,15 @@ Diurnal creates [config.toml](../config.example.toml) on the first interactive l
 
 ```toml
 unread_only = false
+saved_reminder = 200
 preview_lines = 10
 images = true
 ```
 
-- `unread_only` starts the reader with the unread filter enabled when set to `true`. Press **u** to switch while reading.
+- `unread_only` starts your feeds with the unread filter enabled when set to `true`. [Saved](guide.md#save-for-later) starts with all stories.
+- `saved_reminder` sets how many stories trigger a reminder inside Saved. Set it to `500` to wait until 500 stories or `0` to turn it off. The reminder never blocks a save or deletes a story.
 - Set `images = false` to read without pictures, feed icons or image requests.
-- `preview_lines` reserves room for this many lines of feed text when sizing the lead image. Choose a positive number. In a short window the image may move below the text. Scroll to see the entire saved story.
+- `preview_lines` reserves room for this many lines of feed text when sizing the lead image. Choose a positive number. In a short window the image may move below the text. Scroll to see the rest of the story.
 
 Use `diurnal -c ~/reading.toml` or `diurnal --config ~/reading.toml` to load another file. It must already exist. Your feeds, sidebar order and read state stay in the same library.
 
@@ -28,13 +30,13 @@ Below 72 columns, **Tab** switches between full-width panels. The minimum window
 
 ## Refresh
 
-You can open the same library in two windows or run a separate refresh. Each window keeps its own view and may show older read marks until it reloads the library. If another window trims an old story, opening it returns you to the updated list.
+You can open the same library in two windows or run a separate refresh. Each window keeps its own view and may show older stars and read marks until it reloads the library. If another window trims an old story, opening it returns you to the updated list.
 
-Diurnal opens your saved library immediately, then refreshes feeds that are due. Each minute it checks whether another refresh is due, normally allowing at least 15 minutes between requests. Diurnal uses ETag and Last-Modified when available. It caps publisher cache intervals, feed TTL and Retry-After at 24 hours.
+Diurnal opens your local library immediately, then refreshes feeds that are due. Each minute it checks whether another refresh is due, normally allowing at least 15 minutes between requests. Diurnal uses ETag and Last-Modified when available. It caps publisher cache intervals, feed TTL and Retry-After at 24 hours.
 
 Press **r** to request a refresh. Run `diurnal --refresh-only` to refresh once and exit. You can combine it with `--add` or `--import`. Both manual options check feeds before the next scheduled refresh but still honor Retry-After. The refresh summary shows how many feeds are on hold and when the first can retry. Select a feed marked in red to see its error.
 
-Diurnal rejects a refresh with more than 5,000 entries or one that would leave a feed with more than 10,000 unread stories. It preserves your saved stories and reports the error on the feed. For an unread backlog, mark some stories read and press **r** to try again.
+Diurnal rejects a refresh with more than 5,000 entries or one that would leave a feed with more than 10,000 unread stories. It keeps all existing stories and reports the error on the feed. For an unread backlog, mark some stories read and press **r** to try again.
 
 ## Local files
 
@@ -46,7 +48,9 @@ Diurnal rejects a refresh with more than 5,000 entries or one that would leave a
 
 Use absolute paths for the XDG variables. Diurnal restricts the database and SQLite side files to the owner. Use regular files for them. To relocate the library, point `XDG_DATA_HOME` at the new location or link the parent directory.
 
-On normal exit Diurnal keeps every unread story and the 500 most recent read stories per feed. For older read stories it keeps the feed and a hashed article ID so repeated entries stay read. Diurnal loads headline details near the selection. Full articles fetched with **Read more** are temporary. It keeps up to 2 MiB of recent article text and always keeps the current story open.
+On normal exit Diurnal keeps every starred or unread story, plus the 500 most recent unstarred read stories per feed. For older unstarred read stories it keeps the feed and a hashed article ID so repeated entries stay read. Diurnal loads headline details near the selection. Full articles fetched with **Read more** are temporary. It keeps up to 2 MiB of recent article text and always keeps the current story open.
+
+Close older versions of Diurnal before using Saved. Versions without this feature can discard starred stories during history cleanup.
 
 Images expire after seven days. When the cache exceeds 256 MiB, Diurnal removes the oldest images first.
 
@@ -56,6 +60,6 @@ Diurnal contacts feed publishers during refresh and can load pictures from third
 
 Only import OPML files you trust. Diurnal skips local addresses in OPML. Public subscriptions, articles and images cannot switch to private addresses through DNS or redirects. Diurnal blocks redirects from HTTPS to HTTP and skips insecure HTTP links and images from HTTPS feeds.
 
-To subscribe to a local feed, use **a** or `--add` with a local IP address, `localhost` or a `.local` name. For a private server with an ordinary DNS name, use `diurnal --add-local https://news.example.org/feed`. This grants that subscription local access. If an earlier build inferred local access for an ordinary hostname from DNS, add that URL again with `--add-local` to confirm it. OPML exports contain URLs only and cannot grant this permission. Local feeds can only load articles and pictures from the same scheme, host and port.
+To subscribe to a local feed, use **a** or `--add` with a local IP address, `localhost` or a `.local` name. For a private server with an ordinary DNS name, use `diurnal --add-local https://news.example.org/feed`. This grants that subscription local access. If an earlier build inferred local access for an ordinary hostname from DNS, add that URL again with `--add-local` to confirm it. OPML exports contain URLs only and cannot grant this permission. Local feeds can only load articles and pictures from the same scheme, host and port. Starred stories from a removed feed keep that permission and the same restrictions.
 
 [Reader guide](guide.md) · [Back to Diurnal](../README.md)
