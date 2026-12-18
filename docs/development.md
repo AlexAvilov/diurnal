@@ -37,6 +37,6 @@ CI uses Rust 1.100.1. The [workflow](../.github/workflows/ci.yml) builds and tes
 
 Pushing a tag such as `v0.1.0` that matches the package version prepares a **draft** GitHub release. It includes four binaries, the MIT license, third-party notices, `SHA256SUMS` and a copy of `install.sh` pinned to that tag.
 
-Tag after the repository is public to generate [build attestations](https://github.com/actions/attest). Verify a downloaded file with `gh attestation verify FILE --repo AlexAvilov/diurnal`. Review the assets and notes before publishing. Test the [release installer](install.md#from-a-release) while signed out on macOS and Linux before putting it in the README.
+The release workflow generates [build attestations](https://github.com/actions/attest) for the public repository. Verify a downloaded file with `gh attestation verify FILE --repo AlexAvilov/diurnal`. Review the assets and notes before publishing. After publication, test the [release installer](install.md#from-a-release) from the README while signed out on macOS and Linux.
 
 [Back to Diurnal](../README.md)

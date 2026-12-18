@@ -10,9 +10,19 @@ Diurnal is a simple RSS reader for macOS and Linux. Press **Enter** to read what
 
 ## Install
 
-Until the first release, [build from source](docs/install.md#from-a-checkout) with Rust, Cargo and a C compiler. Run `./run.sh` to try Diurnal or `./install.sh --local` to install it.
+On macOS or Linux, run
 
-Start with five sample feeds. Press **a** to add your own, **s** to save a story or **?** for help.
+```sh
+curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/AlexAvilov/diurnal/releases/latest/download/install.sh | sh
+```
+
+Run `diurnal` to start reading. If your shell can’t find it, run `~/.local/bin/diurnal`.
+
+[Download a binary](https://github.com/AlexAvilov/diurnal/releases/latest) · [Build from source](docs/install.md#from-a-checkout)
+
+## Start reading
+
+Explore the five sample feeds. Press **a** to add your own, **s** to save a story or **?** for help.
 
 Diurnal supports [Kitty graphics and Sixel](docs/settings.md#images-and-layout) in terminals including iTerm2, Ghostty, Kitty, Rex and foot. Press **F2** to see your image mode.
 
