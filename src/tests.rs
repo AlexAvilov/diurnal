@@ -87,6 +87,46 @@ const OPML: &str = r#"<opml version="2.0"><body>
  <outline text="Loose" xmlUrl="https://example.com/news"/></body></opml>"#;
 
 #[test]
+fn restoring_local_access_preserves_folder_memberships_and_order() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Store::open(&dir.path().join("library"))?;
+    db.import(&parse::opml(OPML)?.outlines)?;
+    let url = "https://example.org/feed";
+    let source = || -> Result<store::Source> {
+        Ok(db
+            .sources(true)?
+            .into_iter()
+            .find(|s| s.url == url)
+            .unwrap())
+    };
+    assert!(!source()?.local);
+    let before = db.load()?.sections;
+    db.move_outline(before[2].id, true)?;
+    let order = || -> Result<Vec<_>> {
+        Ok(db
+            .load()?
+            .sections
+            .into_iter()
+            .map(|s| (s.id, s.parent, s.name))
+            .collect())
+    };
+    let original = order()?;
+    for _ in 0..2 {
+        let grant = worker::subscriptions(Command::AddLocal(url.into()))?;
+        assert_eq!(db.import(&grant.outlines)?, 0);
+        assert!(source()?.local);
+        assert_eq!(order()?, original);
+    }
+    // Adding the feed explicitly to another location is still supported.
+    db.import(&[parse::Outline::Feed("Top".into(), url.into())])?;
+    assert_eq!(order()?.len(), original.len() + 1);
+    let new = worker::subscriptions(Command::AddLocal("https://other.example.org/rss".into()))?;
+    assert_eq!(db.import(&new.outlines)?, 1);
+    assert_eq!(order()?.len(), original.len() + 2);
+    Ok(())
+}
+
+#[test]
 fn nested_opml_preserves_multiple_memberships_and_read_state() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("test.db");

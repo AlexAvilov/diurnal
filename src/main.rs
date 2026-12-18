@@ -11,7 +11,7 @@ mod worker;
 
 use std::{
     env,
-    io::{IsTerminal, stdout},
+    io::{ErrorKind, IsTerminal, Write, stdout},
     path::{Path, PathBuf},
     thread,
     time::Instant,
@@ -88,6 +88,19 @@ fn start() -> Result<()> {
             )),
             "--add" => imports.push(Command::Add(args.next().context("Missing feed URL")?, 0)),
             "--refresh-only" => once = true,
+            "--licenses" => {
+                let text = concat!(
+                    include_str!("../LICENSE"),
+                    "\n",
+                    include_str!("../THIRD-PARTY-NOTICES.txt")
+                );
+                if let Err(err) = stdout().lock().write_all(text.as_bytes())
+                    && err.kind() != ErrorKind::BrokenPipe
+                {
+                    return Err(err.into());
+                }
+                return Ok(());
+            }
             "--version" | "-V" => {
                 println!("diurnal {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -96,7 +109,7 @@ fn start() -> Result<()> {
                 println!(
                     "diurnal [-c FILE | --config FILE] [--import FILE.opml] [--add FEED_URL | --add-local LOCAL_URL] [--refresh-only]\n\
                     diurnal --export FILE.opml\n\
-                    diurnal --version\n\
+                    diurnal --version | --licenses\n\
                     Config defaults to $XDG_CONFIG_HOME/diurnal/config.toml or ~/.config/diurnal/config.toml\n\
                     ?  Help    a  Subscribe    i/e  Import/export OPML    r  Refresh    s  Save/unsave    u  Filter    U  Mark unread    q  Quit"
                 );

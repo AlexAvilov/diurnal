@@ -2,13 +2,21 @@
 
 ## From a checkout
 
-Before the first release, run `./run.sh` in the project directory to try Diurnal. To install it, run
+For a fresh build, install [stable Rust and Cargo](https://rustup.rs/), Git and a C compiler. SQLite is bundled. To try Diurnal before the first release, run
+
+```sh
+git clone https://github.com/AlexAvilov/diurnal.git
+cd diurnal
+./run.sh
+```
+
+Press **q** to quit. To install the same build, run
 
 ```sh
 ./install.sh --local
 ```
 
-Both commands build Diurnal with stable Rust, Cargo and a C compiler. SQLite is bundled. If Cargo is unavailable, they use an existing `target/release/diurnal` binary, which may predate your latest changes.
+If Cargo is unavailable, both scripts use an existing `target/release/diurnal` binary, which may predate your latest changes.
 
 ## From a release
 
@@ -18,7 +26,9 @@ The following command will work once the first [public release](https://github.c
 curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/AlexAvilov/diurnal/releases/latest/download/install.sh | sh
 ```
 
-It selects a macOS or Linux binary for Apple silicon, Intel or AMD x86-64, or 64-bit ARM. Linux binaries target glibc distributions. The installer verifies the binary against the release’s SHA-256 checksum and runs `diurnal --version` before replacing an existing copy. It needs no administrator access and leaves your shell settings alone.
+It selects a macOS or Linux binary for x86-64 or ARM64, including Apple silicon. The Linux builds need glibc 2.34 or later. On older glibc or musl systems, try [building from source](#from-a-checkout).
+
+The installer verifies the binary against the release’s SHA-256 checksum and runs `diurnal --version` before replacing an existing copy. It needs no administrator access and leaves your shell settings alone.
 
 To inspect the script first, download `install.sh` from the release page. Read it, then run `sh install.sh`. To choose a different directory, run `DIURNAL_INSTALL_DIR="$HOME/bin" sh install.sh`.
 
@@ -32,7 +42,9 @@ export PATH="$HOME/.local/bin:$PATH"
 
 In Fish, run `fish_add_path ~/.local/bin` once.
 
-The **b** shortcut uses `open` on macOS or `xdg-open` on Linux to open a browser. For image support, see [terminal settings](settings.md#images-and-layout).
+While reading a story, press **b** to open its link with `open` on macOS or `xdg-open` on Linux. For image support, see [terminal settings](settings.md#images-and-layout).
+
+Run `diurnal --licenses` to read the MIT license, dependency notices and source links offline.
 
 ## Update or remove
 

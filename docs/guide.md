@@ -8,7 +8,7 @@ Some feeds include the whole story. Others give you a few lines. If the feed inc
 
 On a fresh interactive launch, Diurnal loads the [starter feeds](../starter-feeds.opml). BBC World sits at the top level. Click the arrow next to **Technology** for Ars Technica and Hackaday, or **Science & Space** for NASA and NASA Images.
 
-Existing libraries and first launches with `--add`, `--import` or `--refresh-only` skip the samples. To add them later, download the OPML file above and import it with **i**.
+Existing libraries and first launches with `--add`, `--add-local`, `--import` or `--refresh-only` skip the samples. To add them later, download the OPML file above and import it with **i**.
 
 ## Manage your feeds
 
@@ -22,7 +22,7 @@ A red feed name means the last refresh failed. Select it for details.
 
 A blue dot marks an unread story. Opening the story removes the dot and dims the headline. **U** marks it unread again. The counts update in every folder containing that feed.
 
-Press **u** to show only unread stories. You can move between them with **n** and **p**. Read stories drop out of the list when you return with **Esc**.
+While browsing, press **u** to show only unread stories. Open one and use **n** and **p** to move between stories. Read stories drop out of the filtered list when you return with **Esc**.
 
 ## Save for later
 
@@ -53,8 +53,8 @@ Saved keeps the feed text and any article link even if you remove the feed. Whil
 | m then y | Mark the selected section read. Newsfeed covers every feed |
 | r | Refresh subscriptions |
 | f or Enter in a story | Fetch the article when a link is available |
-| n / p | Next or previous story |
-| b | Open the article in your browser |
+| n / p | While reading, open the next or previous story |
+| b | While reading, open the article in your browser |
 | i / e | Import or export OPML |
 | Esc | Return to headlines or cancel a prompt |
 | F2 | Show the [image mode](settings.md#images-and-layout) and, from 55 columns, draw time |
@@ -64,7 +64,9 @@ Saved keeps the feed text and any article link even if you remove the feed. Whil
 
 Press **i** to import an OPML file. Diurnal preserves nested folders and lets the same feed appear in multiple folders. Reimporting merges subscriptions and keeps the order you set. Diurnal reports skipped URLs, including [local feeds](settings.md#network-and-privacy) that you need to add directly. Malformed XML or a file containing only invalid feeds stops the import.
 
-Press **e** and enter a new filename to export subscriptions in sidebar order. OPML includes folders and URLs. After importing a backup, use `--add-local` again for private servers with ordinary DNS names. Articles, stars and read marks stay in the [local library](settings.md#local-files). Feed URLs may contain private tokens, so Diurnal creates the export with owner-only permissions and refuses to overwrite a file.
+Press **e** and enter a new filename to export subscriptions in sidebar order. OPML includes folders and URLs. Articles, stars and read marks stay in the [local library](settings.md#local-files). Feed URLs may contain private tokens, so Diurnal creates the export with owner-only permissions and refuses to overwrite a file.
+
+After importing a backup, use `--add-local` again for private servers with ordinary DNS names. If the feed is already in a folder, this restores access and keeps its place in the sidebar.
 
 You can also work from the command line. Export runs without opening the reader.
 

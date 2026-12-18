@@ -1,5 +1,7 @@
 # Settings and storage
 
+On first interactive launch, Diurnal contacts the five [starter feeds](../starter-feeds.opml) unless you supply your own subscriptions or already have a library. It connects directly, ignoring system proxies. As you browse, image requests can reach other hosts. See [network and privacy](#network-and-privacy).
+
 Diurnal creates [config.toml](../config.example.toml) on the first interactive launch. It lives in `~/.config/diurnal/` by default. Edit it and restart the reader. All settings are optional.
 
 ```toml
@@ -24,7 +26,7 @@ Diurnal recognizes Ghostty, Kitty and Rex immediately. In other direct terminals
 
 We tested both protocols in iTerm2 3.7.10. To try Sixel there, set `image_protocol = "sixel"` in `config.toml` and restart Diurnal. Other choices are `"kitty"` and `"halfblocks"`. Remove the line to restore automatic detection.
 
-Inside tmux, Kitty graphics require passthrough already enabled and either a recognized client or an explicit `image_protocol = "kitty"` setting. Diurnal leaves tmux settings alone. Sixel is disabled inside tmux and GNU Screen.
+Inside tmux, Kitty graphics require passthrough already enabled and either a recognized client or an explicit `image_protocol = "kitty"` setting. Diurnal leaves tmux settings alone. Sixel is disabled inside tmux. GNU Screen uses colored half blocks.
 
 Below 72 columns, **Tab** switches between full-width panels. The minimum window size is 34 columns by 12 rows.
 
@@ -56,9 +58,9 @@ Images expire after seven days. When the cache exceeds 256 MiB, Diurnal removes 
 
 ## Network and privacy
 
-Diurnal contacts feed publishers during refresh and can load pictures from third-party hosts as you browse. **Read more** contacts the publisher when you request the article. The reader connects directly, ignoring system proxy settings.
+Diurnal contacts feed publishers during refresh. **Read more** requests the linked page from the publisher. Pressing **b** sends the URL to your browser, which uses its own network settings.
 
-Only import OPML files you trust. Diurnal skips local addresses in OPML. Public subscriptions, articles and images cannot switch to private addresses through DNS or redirects. Diurnal blocks redirects from HTTPS to HTTP and skips insecure HTTP links and images from HTTPS feeds.
+Only import OPML files you trust. Diurnal skips local addresses in OPML. For public feeds, Diurnal checks resolved addresses before connecting and checks redirect destinations again. It blocks redirects from HTTPS to HTTP and skips insecure HTTP links and images from HTTPS feeds.
 
 To subscribe to a local feed, use **a** or `--add` with a local IP address, `localhost` or a `.local` name. For a private server with an ordinary DNS name, use `diurnal --add-local https://news.example.org/feed`. This grants that subscription local access. If an earlier build inferred local access for an ordinary hostname from DNS, add that URL again with `--add-local` to confirm it. OPML exports contain URLs only and cannot grant this permission. Local feeds can only load articles and pictures from the same scheme, host and port. Starred stories from a removed feed keep that permission and the same restrictions.
 

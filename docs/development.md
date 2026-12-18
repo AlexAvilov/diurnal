@@ -21,10 +21,22 @@ cp target/release/diurnal target/diurnal-macos-arm64
 tests/install.sh target/diurnal-macos-arm64
 ```
 
+## Dependency notices
+
+The binaries embed [LICENSE](../LICENSE) and [THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt). After changing dependencies, run the following from the checkout with Python 3.9 or newer and the CI Rust toolchain.
+
+```sh
+python3 tools/notices.py > notices.tmp && mv notices.tmp THIRD-PARTY-NOTICES.txt
+```
+
+Review the changed licenses, copyright notices and source links before committing. The generator checks the locked crates for all four targets, including build dependencies. It uses [workspace license copies](../tools/licenses) for packages published without their license files and checks the upstream revision. CI compares the generated notices with the committed file. The installer test checks `diurnal --licenses` against both files.
+
 ## Release process
 
 CI uses Rust 1.100.1. The [workflow](../.github/workflows/ci.yml) builds and tests macOS and Linux on x86-64 and ARM64. Each job tests the installer against its native binary.
 
-Pushing a tag such as `v0.1.0` that matches the package version prepares a **draft** GitHub release. The draft contains four binaries, `SHA256SUMS` and a copy of `install.sh` pinned to that tag. For public repositories the workflow also generates [build attestations](https://github.com/actions/attest). Verify a downloaded file with `gh attestation verify FILE --repo AlexAvilov/diurnal`. Review the assets and notes before publishing. Verify the [release installer](install.md#from-a-release) while signed out before putting it in the README.
+Pushing a tag such as `v0.1.0` that matches the package version prepares a **draft** GitHub release. It includes four binaries, the MIT license, third-party notices, `SHA256SUMS` and a copy of `install.sh` pinned to that tag.
+
+Tag after the repository is public to generate [build attestations](https://github.com/actions/attest). Verify a downloaded file with `gh attestation verify FILE --repo AlexAvilov/diurnal`. Review the assets and notes before publishing. Test the [release installer](install.md#from-a-release) while signed out on macOS and Linux before putting it in the README.
 
 [Back to Diurnal](../README.md)

@@ -202,18 +202,23 @@ impl Store {
                             "INSERT OR IGNORE INTO feeds(url,title) VALUES(?1,?2)",
                             params![url, host],
                         )?;
-                        if matches!(item, Outline::LocalFeed(..)) {
-                            db.execute(
-                                "INSERT OR IGNORE INTO local_permissions(feed) SELECT id FROM feeds WHERE url=?1",
-                                [url],
-                            )?;
-                        }
                         let subscribed: bool = db.query_row(
                             "SELECT EXISTS(
                             SELECT 1 FROM outlines o JOIN feeds f ON f.id=o.feed WHERE f.url=?1)",
                             [url],
                             |r| r.get(0),
                         )?;
+                        if matches!(item, Outline::LocalFeed(..)) {
+                            db.execute(
+                                "INSERT OR IGNORE INTO local_permissions(feed) SELECT id FROM feeds WHERE url=?1",
+                                [url],
+                            )?;
+                            // Restoring permission after an OPML import must
+                            // leave the existing folder memberships alone.
+                            if subscribed {
+                                continue;
+                            }
+                        }
                         added += usize::from(!subscribed);
                         db.execute(
                             "INSERT OR IGNORE INTO outlines(parent,feed,title)
