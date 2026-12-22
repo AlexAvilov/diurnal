@@ -142,6 +142,7 @@ pub struct Reader {
     pub status: String,
     pub input_error: Option<String>,
     pub prompt: Option<(char, String)>,
+    pub saving_folder: bool,
     pub loading: bool,
     pub article_status: String,
     pub article_mode: ArticleMode,
@@ -167,10 +168,7 @@ impl Reader {
 
     pub fn update(&mut self, mut data: Snapshot) {
         // Keep the article and the set being confirmed stable during refresh.
-        if self.view == View::Reading
-            || self.holding_unsaved()
-            || matches!(self.prompt, Some(('m' | 'd', _)))
-        {
+        if self.view == View::Reading || self.holding_unsaved() || self.editing_section() {
             self.deferred = Some(data);
             return;
         }
@@ -359,6 +357,52 @@ impl Reader {
             reload = saved_at.is_some();
         }
         reload
+    }
+
+    pub fn editing_section(&self) -> bool {
+        matches!(self.prompt, Some(('m' | 'd' | 'c' | 'R' | 'a', _)))
+    }
+
+    pub fn finish_folder(
+        &mut self,
+        data: Snapshot,
+        result: anyhow::Result<Option<i64>>,
+    ) -> Option<&'static str> {
+        self.saving_folder = false;
+        let (kind, text) = self.prompt.take()?;
+        let target = self.folder().id;
+        self.update(data);
+        let focus = match result {
+            Ok(focus) => focus,
+            Err(error) => {
+                // Never reopen an editor against a different folder if
+                // another window removed the original selection.
+                if kind != 'd' && self.folder().id == target {
+                    self.prompt = Some((kind, text));
+                }
+                self.input_error = Some(crate::parse::diagnostic(&error));
+                return None;
+            }
+        };
+        if let Some(id) = focus {
+            self.reveal_section(id);
+        }
+        Some(match kind {
+            'c' => "Folder created",
+            'R' => "Folder renamed",
+            _ => "Folder deleted · feeds kept",
+        })
+    }
+
+    fn reveal_section(&mut self, id: i64) {
+        if let Some(i) = self.sections.iter().position(|s| s.id == id) {
+            let mut parent = self.sections[i].parent;
+            while let Some(p) = parent {
+                self.sections[p].expanded = Some(true);
+                parent = self.sections[p].parent;
+            }
+            self.select(i);
+        }
     }
 
     pub fn folder(&self) -> &Section {

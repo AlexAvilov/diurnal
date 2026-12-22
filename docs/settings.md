@@ -9,11 +9,13 @@ unread_only = false
 saved_reminder = 200
 preview_lines = 10
 images = true
+animate_gifs = true
 ```
 
 - `unread_only` starts your feeds with the unread filter enabled when set to `true`. [Saved](guide.md#save-for-later) starts with all stories.
 - `saved_reminder` sets how many stories trigger a reminder inside Saved. Set it to `500` to wait until 500 stories or `0` to turn it off. The reminder never blocks a save or deletes a story.
 - Set `images = false` to read without pictures, feed icons or image requests.
+- Set `animate_gifs = false` to keep GIFs still while reading.
 - `preview_lines` reserves room for this many lines of feed text when sizing the lead image. Choose a positive number. In a short window the image may move below the text. Scroll to see the rest of the story.
 
 Use `diurnal -c ~/reading.toml` or `diurnal --config ~/reading.toml` to load another file. It must already exist. Your feeds, sidebar order and read state stay in the same library.
@@ -21,6 +23,10 @@ Use `diurnal -c ~/reading.toml` or `diurnal --config ~/reading.toml` to load ano
 ## Images and layout
 
 Diurnal uses **Kitty graphics** in iTerm2, Ghostty, Kitty and Rex, and **Sixel** in foot and Sixel-enabled XTerm. Press **F2** to see the mode. At 55 columns or wider it also shows draw time.
+
+With Kitty graphics or Sixel, one visible GIF plays at a time in an open story, at up to 15 frames per second. Diurnal skips frames in fast animations and gives your keystrokes priority on slow connections. When a GIF finishes, its last frame stays visible and the next GIF can play. Scrolling it out of view stops playback. Thumbnails, half blocks and GIFs above four megapixels show a still frame.
+
+Full articles can include up to 80 pictures. Diurnal requests them as they come into view. Filtering catches common ads and tracking pixels, but a publisher can serve both ads and photos from the same place. For no image requests, use `images = false`.
 
 Diurnal recognizes Ghostty, Kitty and Rex immediately. In other direct terminals it checks once at startup, waiting up to 100 ms. It prefers Kitty graphics with Unicode placeholders, then Sixel with a known cell size. Otherwise it uses colored half blocks.
 

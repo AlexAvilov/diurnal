@@ -1,3 +1,4 @@
+mod animation;
 mod terminal;
 
 use terminal::Graphics;
@@ -28,6 +29,7 @@ use std::{
     fs,
     io::{Cursor, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -42,6 +44,7 @@ struct Key {
 struct Request {
     key: Key,
     id: u32,
+    animate: bool,
     bounds: Option<Size>,
 }
 
@@ -69,6 +72,8 @@ struct Picture {
     size: Size,
     dims: (u32, u32),
     image: SlicedProtocol,
+    gif: Option<Arc<[u8]>>,
+    gif_thumbnail: bool,
     bytes: usize,
 }
 
@@ -162,11 +167,12 @@ fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     Ok(source.decode()?)
 }
 
-fn load(
+fn encode(
     cache: &DiskCache,
     req: &Request,
     protocol: ImageProtocol,
-) -> Result<(DynamicImage, (u32, u32), Size)> {
+    passthrough: bool,
+) -> Result<Picture> {
     let resource = &req.key.resource;
     // Separate local responses from the public cache for the same URL.
     let key = if resource.feed.local {
@@ -179,12 +185,12 @@ fn load(
         && meta.len() <= MAX_FILE
         && meta.modified()?.elapsed().unwrap_or_default() < LIFETIME
         && let Ok(bytes) = fs::read(&path)
-        && let Ok(img) = scaled(&bytes, req, protocol)
+        && let Ok(img) = prepare(&bytes, req, protocol, passthrough)
     {
         return Ok(img);
     }
     let bytes = net::bytes(net::get(resource)?, MAX_FILE)?;
-    let image = scaled(&bytes, req, protocol)?;
+    let image = prepare(&bytes, req, protocol, passthrough)?;
     if let Ok(mut file) = tempfile::Builder::new()
         .prefix(&format!("{key}."))
         .suffix(".tmp")
@@ -197,20 +203,60 @@ fn load(
     Ok(image)
 }
 
-fn scaled(
+fn prepare(
     bytes: &[u8],
     req: &Request,
     protocol: ImageProtocol,
-) -> Result<(DynamicImage, (u32, u32), Size)> {
+    passthrough: bool,
+) -> Result<Picture> {
     // Parallelize network and encoding work but only hold one full-size decode.
     static DECODING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _permit = DECODING.lock().unwrap_or_else(|p| p.into_inner());
+    let permit = DECODING.lock().unwrap_or_else(|p| p.into_inner());
     let original = decode(bytes)?;
     let dims = (original.width(), original.height());
     let cell = req.key.cell;
     let size = req
         .bounds
         .map_or(req.key.size, |bounds| fitted(dims, bounds, cell));
+    let img = scale_image(&original, size, cell, protocol);
+    drop(original);
+    drop(permit);
+    // Larger animations keep the first frame. Bound both the compositing
+    // canvas and the compressed data retained in the ordinary image cache.
+    let playable = req.animate
+        && protocol != ImageProtocol::Halfblocks
+        && dims.0 * dims.1 <= 4_000_000
+        && (bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a"));
+    let gif: Option<Arc<[u8]>> = (playable && req.bounds.is_some()).then(|| Arc::from(bytes));
+    let bytes = (img.width() * img.height() * 6) as usize + gif.as_ref().map_or(0, |g| g.len());
+    let image = render_protocol(
+        img,
+        size,
+        cell,
+        req.id,
+        protocol,
+        passthrough,
+        gif.is_some(),
+    )?;
+    Ok(Picture {
+        dims,
+        image,
+        gif,
+        gif_thumbnail: playable && req.bounds.is_none(),
+        bytes,
+        drawn: false,
+        size,
+        id: req.id,
+    })
+}
+
+fn scale_image(
+    original: &DynamicImage,
+    size: Size,
+    cell: (u32, u32),
+    protocol: ImageProtocol,
+) -> DynamicImage {
+    let dims = (original.width(), original.height());
     let w = cell.0 * u32::from(size.width);
     let h = cell.1 * u32::from(size.height);
     // Sixel paints at 1:1. Kitty can scale to fit its cells, so provide Retina
@@ -241,28 +287,29 @@ fn scaled(
         .min((u64::from(dims.0) * h as u64 / w as u64) as u32)
         .max(1);
     let crop = image::imageops::crop_imm(
-        &original,
+        original,
         (dims.0 - crop_w) / 2,
         (dims.1 - crop_h) / 2,
         crop_w,
         crop_h,
     );
     let img = image::imageops::resize(&*crop, w, h, FilterType::Triangle);
-    Ok((DynamicImage::ImageRgba8(img), dims, size))
+    DynamicImage::ImageRgba8(img)
 }
 
-fn encode(
-    cache: &DiskCache,
-    req: &Request,
+fn render_protocol(
+    img: DynamicImage,
+    size: Size,
+    cell: (u32, u32),
+    id: u32,
     protocol: ImageProtocol,
     passthrough: bool,
-) -> Result<Picture> {
-    let (img, dims, size) = load(cache, req, protocol)?;
-    let cell = req.key.cell;
-    let bytes = (img.width() * img.height() * 6) as usize;
+    animation: bool,
+) -> Result<SlicedProtocol> {
     let image = match protocol {
         ImageProtocol::Kitty => {
-            SlicedProtocol::Kitty(Kitty::new(img, size, req.id, passthrough, false, false)?)
+            let compress = animation && img.width() * img.height() >= 4096;
+            SlicedProtocol::Kitty(Kitty::new(img, size, id, passthrough, compress, false)?)
         }
         ImageProtocol::Sixel => {
             // Supply the measured cell size. Only the UI thread may probe stdin.
@@ -273,14 +320,12 @@ fn encode(
         }
         ImageProtocol::Halfblocks => SlicedProtocol::Halfblocks(Halfblocks::new(img, size)?),
     };
-    Ok(Picture {
-        dims,
-        image,
-        bytes,
-        drawn: false,
-        size,
-        id: req.id,
-    })
+    Ok(image)
+}
+
+fn next_id(id: &mut u32) -> u32 {
+    *id = id.wrapping_add(1).max(1);
+    *id
 }
 
 pub struct Pictures {
@@ -295,6 +340,8 @@ pub struct Pictures {
     jobs: Sender<Request>,
     ready: Receiver<(Key, Option<Picture>)>,
     next_id: u32,
+    player: animation::Player,
+    pub animate_gifs: bool,
 }
 
 impl Pictures {
@@ -332,12 +379,27 @@ impl Pictures {
             failed: HashMap::new(),
             jobs,
             ready,
+            player: animation::Player::new(protocol, passthrough),
+            animate_gifs: true,
             next_id: (std::process::id() % 8192) << 10,
         }
     }
 
-    pub fn poll(&mut self) -> bool {
-        let mut dirty = false;
+    pub fn wait(&self) -> Duration {
+        self.player.wait()
+    }
+
+    pub fn drawn(&mut self, elapsed: Duration) {
+        self.player.drawn(elapsed);
+    }
+
+    pub fn poll(&mut self, input: &Input, busy: bool) -> bool {
+        let mut dirty = self.player.ready()
+            && !busy
+            && !input.pending()
+            && self
+                .player
+                .poll(&mut self.retired, &mut self.cache, &mut self.bytes);
         while let Ok((mut key, result)) = self.ready.try_recv() {
             dirty = true;
             self.pending.remove(&key.resource);
@@ -371,6 +433,10 @@ impl Pictures {
         let before = self.failed.len();
         self.failed.retain(|_, t| t.elapsed().as_secs() < 300);
         dirty || self.failed.len() < before
+    }
+
+    pub fn finish_frame(&mut self) {
+        self.player.finish_frame(&mut self.retired);
     }
 
     pub fn flush_retired(&mut self, mut output: impl Write) -> std::io::Result<()> {
@@ -456,25 +522,43 @@ impl Pictures {
             cell: self.cell,
             size,
         };
-        if let Some(index) = self.cache.iter().position(|(k, _)| *k == key) {
+        if let Some(index) = self
+            .cache
+            .iter()
+            .position(|(k, pic)| *k == key && !(bounds.is_some() && pic.gif_thumbnail))
+        {
             let pair = self.cache.remove(index)?;
             self.cache.push_front(pair);
-            self.cache[0].1.drawn = true;
-            return Some(&self.cache[0].1.image);
+            let picture = &mut self.cache[0].1;
+            if bounds.is_some()
+                && self.animate_gifs
+                && let Some(source) = &picture.gif
+                && let Some(image) = self.player.show(
+                    picture.id,
+                    &key,
+                    source,
+                    &mut self.next_id,
+                    &mut self.retired,
+                )
+            {
+                return Some(image);
+            }
+            picture.drawn = true;
+            return Some(&picture.image);
         }
-        if !self.pending.contains(path) && !self.failed.contains_key(path) {
-            self.next_id = self.next_id.wrapping_add(1).max(1);
-            if self
+        if !self.pending.contains(path)
+            && !self.failed.contains_key(path)
+            && self
                 .jobs
                 .try_send(Request {
                     key: key.clone(),
-                    id: self.next_id,
+                    id: next_id(&mut self.next_id),
+                    animate: self.animate_gifs,
                     bounds,
                 })
                 .is_ok()
-            {
-                self.pending.insert(key.resource);
-            }
+        {
+            self.pending.insert(key.resource);
         }
         None
     }
@@ -525,6 +609,7 @@ impl Pictures {
 
 impl Drop for Pictures {
     fn drop(&mut self) {
+        self.player.stop(&mut self.retired);
         if self.protocol == ImageProtocol::Kitty {
             self.retired.extend(
                 self.cache
@@ -584,6 +669,7 @@ fn sixel_highlight_reuses_the_image_and_article_scrolling_clips_it() -> Result<(
     )?;
     let area = Rect::new(0, 0, 6, 4);
     let req = Request {
+        animate: true,
         id: 1,
         bounds: None,
         key: Key {
@@ -660,6 +746,7 @@ fn first_encode_uses_actual_portrait_dimensions() -> Result<()> {
         image::ImageFormat::Png,
     )?;
     let req = Request {
+        animate: true,
         id: 3,
         key: Key {
             resource,

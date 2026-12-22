@@ -19,6 +19,7 @@ pub enum Command {
     AddLocal(String),
     Move(i64, bool),
     Unsubscribe(i64),
+    Folder(crate::store::FolderEdit),
     Import(PathBuf),
     Export(PathBuf),
     Refresh,
@@ -32,6 +33,7 @@ pub enum Command {
 
 pub enum Message {
     Data(Snapshot),
+    Folder(Snapshot, Result<Option<i64>>),
     Tree(Vec<crate::model::Section>),
     Notice(&'static str),
     Excerpt(i64, String),
@@ -192,6 +194,13 @@ pub fn run(
                     if active.is_empty() { refresh = Some(true); }
                     else { ui.send(Message::Status("Refresh in progress…".into()))?; }
                 }
+                Ok(Command::Folder(edit)) => {
+                    let result = db.edit_folder(edit);
+                    // A transient snapshot failure must not lose the edit's
+                    // completion event or run the transaction a second time.
+                    let data = db.load().or_else(|_| db.load())?;
+                    ui.send(Message::Folder(data, result))?;
+                }
                 Ok(cmd @ (Command::Mark(_) | Command::Unread(_) | Command::Excerpt(_)
                       | Command::SetSaved(..) | Command::Move(..) | Command::Unsubscribe(_))) => {
                     if let Err(error) = apply(&db, &ui, cmd) {
@@ -219,7 +228,12 @@ pub fn run(
                             }
                             refresh = Some(false);
                         }
-                        Err(error) => ui.send(Message::Error(parse::diagnostic(&error)))?,
+                        Err(error) => {
+                            if parent != 0 {
+                                ui.send(Message::Data(db.load()?))?;
+                            }
+                            ui.send(Message::Error(parse::diagnostic(&error)))?;
+                        }
                     }
                 },
             },

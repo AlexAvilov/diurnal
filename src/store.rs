@@ -13,6 +13,12 @@ use crate::{
     parse::{self, FeedOrigin, Outline, Parsed},
 };
 
+pub enum FolderEdit {
+    Create(i64, String),
+    Rename(i64, String),
+    Delete(i64),
+}
+
 pub const MAX_WAIT: i64 = 24 * 60 * 60;
 
 pub fn now_millis() -> i64 {
@@ -244,24 +250,127 @@ impl Store {
             Ok(added)
         }
         let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        if parent != 0 {
+            Self::folder_parent(&tx, parent)?;
+        }
         let count = insert(&tx, outlines, parent)?;
         tx.commit()?;
         Ok(count)
+    }
+
+    fn folder_parent(db: &Connection, id: i64) -> Result<i64> {
+        db.query_row(
+            "SELECT parent FROM outlines WHERE id=?1 AND feed IS NULL",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .context("Folder no longer exists")
+    }
+
+    fn children(db: &Connection, parent: i64) -> Result<Vec<i64>> {
+        Ok(db
+            .prepare(
+                "SELECT o.id
+            FROM outlines o LEFT JOIN outline_order p ON p.outline=o.id
+            WHERE o.parent=?1 ORDER BY p.position IS NULL, p.position, o.id",
+            )?
+            .query_map([parent], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn save_order(db: &Connection, ids: &[i64]) -> Result<()> {
+        let mut save =
+            db.prepare("INSERT OR REPLACE INTO outline_order(outline,position) VALUES(?1,?2)")?;
+        for (position, key) in ids.iter().enumerate() {
+            save.execute(params![key, position as i64])?;
+        }
+        Ok(())
+    }
+
+    pub fn edit_folder(&self, edit: FolderEdit) -> Result<Option<i64>> {
+        let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        let mut focus = None;
+        match edit {
+            FolderEdit::Create(parent, name) => {
+                let mut ancestor = parent;
+                for _ in 1..64 {
+                    if ancestor == 0 {
+                        break;
+                    }
+                    ancestor = Self::folder_parent(&tx, ancestor)?;
+                }
+                anyhow::ensure!(ancestor == 0, "OPML supports up to 64 folder levels");
+                let name = parse::clean(&name);
+                anyhow::ensure!(!name.is_empty(), "Enter a folder name");
+                let added = tx.execute(
+                    "INSERT OR IGNORE INTO outlines(parent,title) VALUES(?1,?2)",
+                    params![parent, name],
+                )?;
+                anyhow::ensure!(added == 1, "Folder already exists here");
+                focus = Some(tx.last_insert_rowid());
+            }
+            FolderEdit::Rename(id, name) => {
+                Self::folder_parent(&tx, id)?;
+                let name = parse::clean(&name);
+                anyhow::ensure!(!name.is_empty(), "Enter a folder name");
+                let changed = tx.execute(
+                    "UPDATE OR IGNORE outlines SET title=?1 WHERE id=?2",
+                    params![name, id],
+                )?;
+                anyhow::ensure!(changed == 1, "Folder already exists here");
+            }
+            FolderEdit::Delete(id) => {
+                let parent = Self::folder_parent(&tx, id)?;
+                let mut siblings = Self::children(&tx, parent)?;
+                let index = siblings
+                    .iter()
+                    .position(|&key| key == id)
+                    .context("Folder no longer exists")?;
+                // Splice children into the old position. When the parent already
+                // has the same feed, keep its existing membership and position.
+                tx.execute("DELETE FROM outlines WHERE id=?1", [id])?;
+                tx.execute(
+                    "DELETE FROM outlines WHERE parent=?1 AND feed IN
+                    (SELECT feed FROM outlines WHERE parent=?2 AND feed IS NOT NULL)",
+                    [id, parent],
+                )?;
+                let children = Self::children(&tx, id)?;
+                let moved = tx.execute(
+                    "UPDATE OR IGNORE outlines SET parent=?1 WHERE parent=?2",
+                    [parent, id],
+                )?;
+                anyhow::ensure!(
+                    moved == children.len(),
+                    "Duplicate folder name above. Rename one folder first."
+                );
+                // Stay near the contents that just moved, including in a
+                // collapsed folder. Fall back to a neighbour at the root.
+                focus = children
+                    .first()
+                    .copied()
+                    .or_else(|| (parent != 0).then_some(parent))
+                    .or_else(|| siblings.get(index + 1).copied())
+                    .or_else(|| index.checked_sub(1).map(|i| siblings[i]));
+                siblings.splice(index..=index, children);
+                Self::save_order(&tx, &siblings)?;
+            }
+        }
+        tx.commit()?;
+        Ok(focus)
     }
 
     // Keep the original OPML order until the user moves a sibling. New
     // subscriptions then follow the ordered group. Children stay attached.
     pub fn move_outline(&self, id: i64, down: bool) -> Result<Option<Vec<Section>>> {
         let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
-        let mut siblings = tx
-            .prepare(
-                "SELECT o.id
-            FROM outlines o LEFT JOIN outline_order p ON p.outline=o.id
-            WHERE o.parent=(SELECT parent FROM outlines WHERE id=?1)
-            ORDER BY p.position IS NULL, p.position, o.id",
-            )?
-            .query_map([id], |row| row.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let parent = tx
+            .query_row("SELECT parent FROM outlines WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .context("Sidebar changed in another window")?;
+        let mut siblings = Self::children(&tx, parent)?;
         let i = siblings
             .iter()
             .position(|&key| key == id)
@@ -271,13 +380,7 @@ impl Store {
             return Ok(None);
         }
         siblings.swap(i, j);
-        {
-            let mut save =
-                tx.prepare("INSERT OR REPLACE INTO outline_order(outline,position) VALUES(?1,?2)")?;
-            for (position, key) in siblings.iter().enumerate() {
-                save.execute(params![key, position as i64])?;
-            }
-        }
+        Self::save_order(&tx, &siblings)?;
         tx.commit()?;
         Ok(Some(self.load_tree()?))
     }

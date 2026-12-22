@@ -232,6 +232,8 @@ pub fn render(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mu
                     ("↵", "Select"),
                     ("J/K", "Move"),
                     ("a", "Subscribe"),
+                    ("c", "Folder"),
+                    ("R", "Rename"),
                     ("d", "Remove"),
                     ("m", "Mark read"),
                     ("i", "Import"),
@@ -292,8 +294,8 @@ pub fn render(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mu
     }
     if let Some((kind, value)) = &state.prompt {
         ui.hits.clear();
-        if *kind == 'a' {
-            subscribe(buf, state, ui, value);
+        if matches!(kind, 'a' | 'c' | 'R') {
+            input_dialog(buf, state, ui, *kind, value);
             return;
         }
         let bottom = line(buf.area, buf.area.height - 1);
@@ -303,6 +305,16 @@ pub fn render(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mu
         let prompt = match kind {
             'i' => " OPML path  ",
             'e' => " Export to  ",
+            'd' if state.sections[state.section].expanded.is_some() && bottom.width < 47 => {
+                " Delete folder? y/n · Keep feeds"
+            }
+            'd' if state.sections[state.section].expanded.is_some() => {
+                confirmation = format!(
+                    " Delete folder? y/n · Move contents up · {}",
+                    state.sections[state.section].name
+                );
+                &confirmation
+            }
             'd' => {
                 confirmation = format!(
                     " Remove feed?  y/n  ·  {} ",
@@ -367,7 +379,9 @@ fn shortcuts(buf: &mut Buffer, state: &mut Reader, ui: &mut Controls) {
             ("Enter", "Open / expand"),
             ("s", "Save / unsave"),
             ("o", "Sort Saved by age"),
-            ("a / d", "Subscribe / remove"),
+            ("a", "Subscribe"),
+            ("c / R", "Create / rename folder in Feeds"),
+            ("d", "Remove feed / delete folder"),
             ("i / e", "Import / export OPML"),
             ("u / U", "Filter / mark unread"),
             ("m", "Mark section read"),
@@ -424,7 +438,7 @@ fn field_tail(value: &str, mut width: usize) -> &str {
     &value[start..]
 }
 
-fn subscribe(buf: &mut Buffer, state: &Reader, ui: &mut Controls, value: &str) {
+fn input_dialog(buf: &mut Buffer, state: &Reader, ui: &mut Controls, kind: char, value: &str) {
     let dialog = center(inset(buf.area, 1, 0), 66, 10);
     Clear.render(dialog, buf);
     Block::bordered()
@@ -433,32 +447,54 @@ fn subscribe(buf: &mut Buffer, state: &Reader, ui: &mut Controls, value: &str) {
         .bg(SIDE)
         .render(dialog, buf);
     let r = inset(dialog, 2, 0);
-    label(buf, line(r, 1), "Subscribe", Style::new().fg(INK).bold());
-    let dest = format!("Add to  ·  {}", state.folder().name);
+    let (title, button, placeholder, hint) = match kind {
+        'c' => (
+            "Create folder",
+            " ↵ Create     ",
+            "▏Folder name",
+            "Folder name",
+        ),
+        'R' => (
+            "Rename folder",
+            " ↵ Rename     ",
+            "▏Folder name",
+            "Folder name",
+        ),
+        _ => (
+            "Subscribe",
+            " ↵ Subscribe  ",
+            "▏https://example.org/feed",
+            "Feed URL",
+        ),
+    };
+    label(buf, line(r, 1), title, Style::new().fg(INK).bold());
+    let dest = format!(
+        "{}  ·  {}",
+        if kind == 'R' { "Current" } else { "Add to" },
+        state.folder().name
+    );
     label(buf, line(r, 2), &dest, MUTED);
     let field = line(r, 4);
     buf.set_style(field, Style::new().bg(ACTIVE));
     if value.is_empty() {
-        label(buf, inset(field, 1, 0), "▏https://example.org/feed", MUTED);
+        label(buf, inset(field, 1, 0), placeholder, MUTED);
     } else {
         let tail = field_tail(value, usize::from(field.width - 3));
         label(buf, inset(field, 1, 0), &format!("{tail}▏"), INK);
     }
-    if let Some(error) = &state.input_error {
+    if state.saving_folder {
+        label(buf, line(r, 5), "Saving…", MUTED);
+        return;
+    } else if let Some(error) = &state.input_error {
         for (i, text) in flow(error, r.width, 2).iter().enumerate() {
             label(buf, line(r, 5 + i as u16), text, ERROR);
         }
     } else {
-        label(buf, line(r, 5), "Feed URL  ·  Ctrl+U clears", MUTED);
+        label(buf, line(r, 5), &format!("{hint}  ·  Ctrl+U clears"), MUTED);
     }
     let submit = Rect::new(r.x, r.y + 8, 14, 1);
     let cancel = Rect::new(r.right() - 12, r.y + 8, 12, 1);
-    label(
-        buf,
-        submit,
-        " ↵ Subscribe  ",
-        Style::new().bg(BLUE).fg(BG).bold(),
-    );
+    label(buf, submit, button, Style::new().bg(BLUE).fg(BG).bold());
     label(buf, cancel, " Esc Cancel ", BODY);
     ui.hits
         .extend([(submit, Action::Open), (cancel, Action::Back)]);
@@ -649,11 +685,14 @@ fn list(buf: &mut Buffer, main: Rect, state: &mut Reader, pics: &mut Pictures, u
     }
     if state.rows.is_empty() {
         let no_saves = state.in_saved() && state.saved_count == 0;
+        let empty_folder = section.expanded.is_some() && section.feeds.is_empty();
         let no_feeds = !state.in_saved() && state.sections.len() <= 2;
         let msg = if state.loading {
             "Opening library…"
         } else if no_saves {
             "No saved stories yet"
+        } else if empty_folder {
+            "This folder is empty"
         } else if section.error.is_some() {
             "This feed could not refresh"
         } else if no_feeds {
@@ -669,6 +708,8 @@ fn list(buf: &mut Buffer, main: Rect, state: &mut Reader, pics: &mut Pictures, u
         label(buf, content, msg, Style::new().fg(INK).bold());
         let help = if no_saves {
             "Press s on a headline or in a story to save it here."
+        } else if empty_folder {
+            "a  Add a feed to this folder"
         } else if no_feeds {
             "a  Add a feed URL    i  Import an OPML file"
         } else if state.only_unread() {

@@ -23,6 +23,32 @@ BINARY = (Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().p
 
 class Feed(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == '/article':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.end_headers()
+            self.wfile.write(b'<article><p>Opening paragraph about pictures in the terminal.</p>'
+                             b'<div class="ad-slot"><img src="/banner.gif"></div>'
+                             b'<img src="/anim.gif"><noscript><img class="ad-unit" src="/offer.gif"></noscript>'
+                             b'<img style="width:1px!important" src="/invisible.gif">'
+                             b'<div class="hidden"><img src="/hidden.gif"></div>'
+                             b'<div class="author-bio"><img src="/portrait.gif"></div>'
+                             b'<div class="more-stories"><a href="/teaser"><img src="/other.gif"></a></div>'
+                             + b'<p>Reading a long story with enough text to scroll to the end.</p>' * 50
+                             + b'<p>Conclusion of this article about pictures.</p></article>')
+            return
+        if self.path.endswith('.gif'):
+            self.server.media.append(self.path)
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/gif')
+            self.end_headers()
+            # A red pixel, then a green one, at 100 ms per frame on repeat.
+            canvas = '04000300' if self.path == '/small.gif' else '01000100'
+            self.wfile.write(bytes.fromhex(
+                f'474946383961{canvas}800000ff000000ff00 21ff0b4e45545343415045322e300301000000'
+                '21f904000a000000 2c000000000100010000 0202440100'
+                '21f904000a000000 2c000000000100010000 02024c0100 3b'))
+            return
         self.send_response(200)
         self.send_header('Content-Type', 'application/rss+xml')
         self.end_headers()
@@ -37,9 +63,9 @@ class Feed(BaseHTTPRequestHandler):
 
 
 class Reader:
-    def __init__(self, env, *, ready=True):
+    def __init__(self, env, *, ready=True, rows=32):
         self.master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 100, 900, 576))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, 100, 900, 18 * rows))
 
         def session():
             os.setsid()
@@ -175,6 +201,53 @@ def check(case, root, url):
             b.send(b'sj')
             wait_for(stars, [('1', 0)])
             return True
+        if case == 'folder-typeahead':
+            db.execute('begin immediate')
+            try:
+                a.send(b'\tcBooks\rcEssays\ra')
+            finally:
+                db.rollback()
+            a.expect(b'Add to', b'')
+            a.send((url + '/other').encode() + b'\r')
+            wait_for('''select p.title, c.title from outlines f join outlines c on f.parent=c.id
+                        join outlines p on c.parent=p.id where f.feed=2''', [('Books', 'Essays')])
+            # Deletion should select the moved feed. Creating another folder
+            # from there targets Books, even on an immediate follow-up key.
+            a.send(b'dycNotes\r')
+            wait_for('''select p.title from outlines c join outlines p on c.parent=p.id
+                        where c.title='Notes' ''', [('Books',)])
+            a.send(b'cNews\rcSports\r')
+            wait_for("select count(*) from outlines where title='Sports'", [(1,)])
+            a.send(b'k')
+            # Select Books first, then try creating a sibling with a duplicate name.
+            a.expect(b'Folder already exists here', b'\x1b[HjjjcNotes\rcOther\r')
+            a.send(b'2\r')
+            wait_for("""select p.title from outlines c join outlines p on c.parent=p.id
+                        where c.title='Notes2'""", [('Books',)])
+            assert not db.execute("select id from outlines where title='NotescOther'").fetchall()
+            return True
+        if case == 'folders':
+            names = 'select title from outlines where feed is null order by id'
+            a.send(b'\tcBooks\r')
+            wait_for(names, [('Books',)])
+            a.send(b'R\x15Reading\r')
+            wait_for(names, [('Reading',)])
+            a.send(b'cEssays\r')
+            wait_for(names, [('Reading',), ('Essays',)])
+            a.send(b'dn')
+            wait_for(names, [('Reading',), ('Essays',)])
+            a.send(b'a' + (url + '/other').encode() + b'\r')
+            membership = 'select folder.title from outlines feed join outlines folder on feed.parent=folder.id where feed.feed=2'
+            wait_for(membership, [('Essays',)])
+            b.close()
+            b = Reader(env)
+            # Leave an Add prompt open in Essays while A deletes it.
+            b.send(b'\tjjj\rja')
+            a.send(b'dy')
+            wait_for(membership, [('Reading',)])
+            b.expect(b'no longer exists', (url + '/stale').encode() + b'\r')
+            wait_for(names, [('Reading',)])
+            return db.execute('select count(*) from outlines where feed is not null').fetchone() == (2,)
         if case == 'subscription':
             a.expect(b'Remove feed', b'\tjjd')
             b.send(b'\tjjdy')
@@ -204,6 +277,71 @@ def check(case, root, url):
         if b is not None:
             b.close()
         db.close()
+
+
+def animation(root, server, protocol, enabled, same_size=False):
+    url = 'http://127.0.0.1:%d' % server.server_port
+    env = dict(PATH='/usr/bin:/bin', TERM='xterm-256color', HOME=str(root))
+    config = root / '.config/diurnal/config.toml'
+    config.parent.mkdir(parents=True)
+    config.write_text(f'image_protocol = "{protocol}"\nanimate_gifs = {str(enabled).lower()}\n')
+    subprocess.run([BINARY, '--refresh-only'], env=env, check=True, stdout=subprocess.PIPE)
+    db = sqlite3.connect(root / '.local/share/diurnal/diurnal.sqlite3')
+    db.execute("insert into feeds(id,url,title,next_fetch) values(1,?,'Test',9999999999)", (url + '/feed',))
+    db.execute("insert into local_permissions values (1)")
+    db.execute("insert into outlines(parent,feed,title) values(0,1,'Test')")
+    db.execute("""insert into articles(feed,uid,title,author,published,snippet,excerpt,link,thumb)
+        values(1,'1','Headline','Test',1500000000,'Preview','Preview',?,?)""",
+               (url + '/article', url + '/anim.gif'))
+    if same_size:
+        # Six lines of text leave a 16 x 6 preview, exactly the thumbnail size.
+        db.execute('update articles set excerpt=?, thumb=?, lead=?',
+                   ('one ' * 124, url + '/small.gif', url + '/small.gif'))
+    db.commit()
+    db.close()
+    server.media = []
+    red, green = {
+        'kitty': (b'/wAA/w==', b'AP8A/w=='),
+        'sixel': (b';2;100;0;0', b';2;0;100;0'),
+        'halfblocks': (b';2;255;0;0', b';2;0;255;0'),
+    }[protocol]
+    reader = Reader(env, rows=20 if same_size else 32)
+
+    def still():
+        # Bound reading time even if a regression keeps transmitting frames.
+        data, reader.pending = reader.pending, bytearray()
+        until = time.monotonic() + .4
+        while time.monotonic() < until:
+            if select.select([reader.master], [], [], .05)[0]:
+                data.extend(os.read(reader.master, 65536))
+        assert green not in data, 'offscreen or disabled GIF still playing'
+
+    try:
+        if same_size:
+            # Sixel may send the 144px-wide image in horizontal bands.
+            size = b'c=16,r=6,' if protocol == 'kitty' else b'q"1;1;144;'
+            reader.expect(size)
+            still()
+            reader.expect(size, b'\r')
+            # Require new frame transfers, not just more bands of the first.
+            reader.expect(b'\x1b[?2026l')
+            reader.expect(size)
+            assert server.media == ['/small.gif'], server.media
+            return
+        reader.expect(red)
+        still()
+        reader.expect(b'Read more', b'\r')
+        reader.expect(red, b'f')
+        if enabled and protocol != 'halfblocks':
+            reader.expect(green)
+            reader.expect(red)
+        else:
+            still()
+        reader.expect(b'Conclusion', b'\x1b[F')
+        still()
+        assert server.media == ['/anim.gif'], server.media
+    finally:
+        reader.close()
 
 
 def startup(root, late):
@@ -265,7 +403,15 @@ if __name__ == '__main__':
     with HTTPServer(('127.0.0.1', 0), Feed) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            for case in ['removed', 'replacement', 'subscription', 'saved',
+            for protocol, enabled in [('kitty', True), ('sixel', True), ('kitty', False), ('halfblocks', True)]:
+                with tempfile.TemporaryDirectory() as directory:
+                    animation(Path(directory), server, protocol, enabled)
+                    print('GIF', protocol, 'enabled' if enabled else 'disabled', 'PASS', flush=True)
+                if enabled and protocol != 'halfblocks':
+                    with tempfile.TemporaryDirectory() as directory:
+                        animation(Path(directory), server, protocol, enabled, same_size=True)
+                        print('GIF', protocol, 'same-size preview PASS', flush=True)
+            for case in ['removed', 'replacement', 'subscription', 'folders', 'folder-typeahead', 'saved',
                          'saved-after-unsubscribe', 'saved-move', 'saved-wheel']:
                 with tempfile.TemporaryDirectory() as directory:
                     ok = check(case, Path(directory), 'http://127.0.0.1:%d' % server.server_port)

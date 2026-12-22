@@ -33,7 +33,7 @@ use ratatui::{
     },
     layout::Position,
 };
-use store::Store;
+use store::{FolderEdit, Store};
 use ui::Controls;
 use worker::{Command, Message};
 
@@ -111,7 +111,8 @@ fn start() -> Result<()> {
                     diurnal --export FILE.opml\n\
                     diurnal --version | --licenses\n\
                     Config defaults to $XDG_CONFIG_HOME/diurnal/config.toml or ~/.config/diurnal/config.toml\n\
-                    ?  Help    a  Subscribe    i/e  Import/export OPML    r  Refresh    s  Save/unsave    u  Filter    U  Mark unread    q  Quit"
+                    ?  Help    a  Subscribe    i/e  Import/export OPML    r  Refresh    s  Save/unsave    u  Filter    U  Mark unread    q  Quit\n\
+                    In Feeds: c  Create folder    R  Rename folder    d  Delete folder or remove feed"
                 );
                 return Ok(());
             }
@@ -154,6 +155,7 @@ fn start() -> Result<()> {
                 Default::default()
             };
             let mut pics = Pictures::new(paths.images, graphics);
+            pics.animate_gifs = config.animate_gifs;
             run(
                 term,
                 &tx,
@@ -229,7 +231,14 @@ fn prompt(reader: &mut Reader, event: Event, tx: &Sender<Command>) -> Result<()>
             }
             KeyCode::Char('y' | 'n') | KeyCode::Esc if matches!(kind, 'm' | 'd') => {
                 if k.code == KeyCode::Char('y') && kind == 'd' {
-                    tx.send(Command::Unsubscribe(reader.sections[reader.section].id))?;
+                    let section = &reader.sections[reader.section];
+                    if section.expanded.is_some() {
+                        tx.send(Command::Folder(FolderEdit::Delete(section.id)))?;
+                        reader.saving_folder = true;
+                        reader.prompt = Some((kind, text));
+                        return Ok(());
+                    }
+                    tx.send(Command::Unsubscribe(section.id))?;
                 } else if k.code == KeyCode::Char('y') {
                     let ids = reader.mark(true);
                     reader.status = format!("Marked {} read", count(ids.len(), "article"));
@@ -241,11 +250,30 @@ fn prompt(reader: &mut Reader, event: Event, tx: &Sender<Command>) -> Result<()>
             }
             KeyCode::Esc => {
                 reader.input_error = None;
+                reader.resume_updates();
                 return Ok(());
+            }
+            KeyCode::Enter if matches!(kind, 'c' | 'R') => {
+                let name = parse::clean(&text);
+                if name.is_empty() {
+                    reader.input_error = Some("Enter a folder name".into());
+                } else {
+                    let edit = if kind == 'c' {
+                        FolderEdit::Create(reader.folder().id, name)
+                    } else {
+                        FolderEdit::Rename(reader.sections[reader.section].id, name)
+                    };
+                    tx.send(Command::Folder(edit))?;
+                    reader.saving_folder = true;
+                    reader.prompt = Some((kind, text));
+                    reader.input_error = None;
+                    return Ok(());
+                }
             }
             KeyCode::Enter if kind == 'a' => match parse::url(&text) {
                 Ok(url) => {
                     tx.send(Command::Add(url.into(), reader.folder().id))?;
+                    reader.resume_updates();
                     reader.input_error = None;
                     return Ok(());
                 }
@@ -275,7 +303,7 @@ fn prompt(reader: &mut Reader, event: Event, tx: &Sender<Command>) -> Result<()>
                 text.pop();
             }
             KeyCode::Char(c)
-                if matches!(kind, 'a' | 'i' | 'e')
+                if matches!(kind, 'a' | 'i' | 'e' | 'c' | 'R')
                     && !c.is_control()
                     && text.len() + c.len_utf8() <= 8192 =>
             {
@@ -283,7 +311,7 @@ fn prompt(reader: &mut Reader, event: Event, tx: &Sender<Command>) -> Result<()>
             }
             _ => {}
         },
-        Event::Paste(s) if matches!(kind, 'a' | 'i' | 'e') => {
+        Event::Paste(s) if matches!(kind, 'a' | 'i' | 'e' | 'c' | 'R') => {
             let value = s.trim();
             if text.len() + value.len() > 8192 || value.chars().any(char::is_control) {
                 reader.input_error = Some("Paste one line up to 8192 bytes".into());
@@ -328,6 +356,7 @@ fn run(
         config,
         ..Controls::default()
     };
+    let mut queued = std::collections::VecDeque::new();
     let mut show_time = false;
     let mut last_ms = 0.0;
     let mut dirty = true;
@@ -357,6 +386,16 @@ fn run(
                         ui.notice = Some("Story no longer in your library");
                     }
                 }
+                Message::Folder(data, result) => {
+                    if result.is_err() {
+                        // These keys were intended for a selection that never
+                        // took effect. Don't type them into the reopened name.
+                        queued.clear();
+                        events.discard_typeahead();
+                    }
+                    ui.notice = reader.finish_folder(data, result);
+                }
+                Message::Tree(_) if reader.editing_section() => tx.send(Command::Reload)?,
                 Message::Tree(tree) => reader.replace_tree(tree),
                 Message::Notice(text) => ui.notice = Some(text),
                 Message::Excerpt(id, text) => {
@@ -417,7 +456,7 @@ fn run(
             dirty = true;
         }
         dirty |= pics.poll_cell(events)?;
-        if pics.poll() || dirty {
+        if pics.poll(events, dirty || !queued.is_empty()) || dirty {
             if let Err(err) = reader.prepare_page(&headlines, term.size()?.height) {
                 reader.input_error = Some(parse::diagnostic(&err));
             }
@@ -425,17 +464,42 @@ fn run(
             let tick = Instant::now();
             execute!(stdout(), BeginSynchronizedUpdate)?;
             term.draw(|f| ui::render(f.buffer_mut(), &mut reader, pics, &mut ui))?;
+            pics.finish_frame();
             pics.flush_retired(stdout().lock())?;
             execute!(stdout(), EndSynchronizedUpdate)?;
+            pics.drawn(tick.elapsed());
             last_ms = tick.elapsed().as_secs_f64() * 1000.;
             dirty = false;
         }
-        let Some(input) = events.next()? else {
+        // Preserve type-ahead until the write and selection are complete.
+        // Bound the queue even if another window holds the SQLite writer.
+        let input = if reader.saving_folder {
+            if queued.len() >= 4096 {
+                thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            events.next(pics.wait())?
+        } else if let Some(next) = queued.pop_front() {
+            Some(next)
+        } else {
+            events.next(pics.wait())?
+        };
+        let Some(input) = input else {
             continue;
         };
         if let Event::Resize(..) = input {
             pics.resize(events);
             dirty = true;
+            continue;
+        }
+        if let Event::Key(k) = input
+            && k.code == KeyCode::Char('c')
+            && k.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            return Ok(());
+        }
+        if reader.saving_folder {
+            queued.push_back(input);
             continue;
         }
         if matches!(input, Event::Key(k) if k.kind != KeyEventKind::Release)
@@ -444,14 +508,8 @@ fn run(
             dirty |= ui.notice.take().is_some();
             dirty |= reader.input_error.take().is_some();
         }
-        if let Event::Key(k) = input
-            && k.code == KeyCode::Char('c')
-            && k.modifiers.contains(KeyModifiers::CONTROL)
-        {
-            return Ok(());
-        }
         if let Event::Key(k) = input {
-            let edit = matches!(reader.prompt, Some(('a' | 'i' | 'e', _)));
+            let edit = matches!(reader.prompt, Some(('a' | 'i' | 'e' | 'c' | 'R', _)));
             let clear =
                 edit && k.code == KeyCode::Char('u') && k.modifiers == KeyModifiers::CONTROL;
             if !clear
@@ -552,12 +610,15 @@ fn run(
                     continue;
                 }
                 Char('a') if browsing => Subscribe,
-                Char('d')
-                    if reader.view == View::Tree
-                        && reader.sections[reader.section].id > 0
-                        && reader.sections[reader.section].expanded.is_none() =>
-                {
-                    reader.prompt = Some(('d', String::new()));
+                Char(c @ ('c' | 'R' | 'd')) if reader.view == View::Tree => {
+                    let section = &reader.sections[reader.section];
+                    let value = match c {
+                        'c' => String::new(),
+                        'd' if section.id > 0 => String::new(),
+                        'R' if section.expanded.is_some() => section.name.clone(),
+                        _ => continue,
+                    };
+                    reader.prompt = Some((c, value));
                     dirty = true;
                     continue;
                 }
@@ -628,7 +689,7 @@ fn run(
                 } else if reader.article_mode == ArticleMode::Preview {
                     if !story.full.is_empty() {
                         reader.show_full();
-                    } else if pages.request(a.id, link.clone()) {
+                    } else if pages.request(a.id, link.clone(), story.lead_image.clone()) {
                         reader.article_mode = ArticleMode::Loading;
                     } else {
                         reader.article_status = "Busy. Press f again shortly.".into();

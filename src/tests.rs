@@ -14,6 +14,7 @@ const RSS: &str = r#"<rss version="2.0" xmlns:media="http://search.yahoo.com/mrs
  <item><guid>2</guid><title>Second</title>
  <enclosure url="https://example.org/photo.png" length="233" type="image/png"/></item>
  <item><guid>3</guid><title>Third</title><description><![CDATA[<img width="1" src="/pixel">
+ <div class="ad-slot"><img src="/banner.jpg"></div><img style="display: none" src="/hidden.gif">
  <img data-src="/actual.jpg">Hello]]></description></item>
  </channel></rss>"#;
 
@@ -248,7 +249,7 @@ fn readability_preserves_paragraph_and_picture_order() -> Result<()> {
     );
     let base = parse::url("https://example.org/path/story")?;
     let origin = Arc::new(parse::FeedOrigin::new(&base, false));
-    let parts = page::extract(&html, &base, &origin)?;
+    let parts = page::extract(&html, &base, &origin, None)?;
     let order: Vec<_> = parts
         .iter()
         .filter_map(|part| match part {
@@ -271,11 +272,11 @@ fn readability_preserves_paragraph_and_picture_order() -> Result<()> {
             "Closing."
         ]
     );
-    assert!(page::extract("<html><body></body></html>", &base, &origin).is_err());
+    assert!(page::extract("<html><body></body></html>", &base, &origin, None).is_err());
 
     let local = Arc::new(parse::FeedOrigin::new(&base, true));
     let html = html.replace("/first.jpg", "https://other.example/first.jpg");
-    let parts = page::extract(&html, &base, &local)?;
+    let parts = page::extract(&html, &base, &local, None)?;
     let pictures: Vec<_> = parts
         .iter()
         .filter_map(|part| match part {
@@ -1567,5 +1568,375 @@ fn legacy_dns_results_do_not_grant_local_permission() -> Result<()> {
     let local = worker::subscriptions(Command::AddLocal(url.into()))?;
     db.import(&local.outlines)?;
     assert!(Store::open(&path)?.sources(true)?[0].local);
+    Ok(())
+}
+
+#[test]
+fn folder_edits_keep_order_and_reject_stale_destinations() -> Result<()> {
+    use FolderEdit::*;
+    let dir = tempdir()?;
+    let path = dir.path().join("library");
+    let db = Store::open(&path)?;
+    let other = Store::open(&path)?;
+    let feed =
+        |name: &str| parse::Outline::Feed(name.into(), format!("https://example.org/{name}"));
+    db.import(&[feed("One")])?;
+    let id = db.edit_folder(Create(0, "Books".into()))?.unwrap();
+    let sub = db.edit_folder(Create(id, "Quotes".into()))?.unwrap();
+    db.import_into(&[feed("One"), feed("Two")], id)?;
+    db.import_into(&[feed("Three")], sub)?;
+    let conflict = db.edit_folder(Create(0, "Quotes".into()))?.unwrap();
+    assert!(db.edit_folder(Rename(id, "Quotes".into())).is_err());
+    assert!(db.edit_folder(Delete(id)).is_err());
+    assert_eq!(db.load()?.sections.len(), 9);
+    db.edit_folder(Rename(sub, "  Other   books ".into()))?;
+    db.move_outline(sub, true)?;
+    db.move_outline(sub, true)?;
+    db.edit_folder(Delete(id))?;
+    assert!(other.edit_folder(Rename(id, "Oops".into())).is_err());
+    assert!(other.edit_folder(Create(id, "Oops".into())).is_err());
+    assert!(other.import_into(&[feed("Oops")], id).is_err());
+    let sections = other.load()?.sections;
+    assert_eq!(
+        sections.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        [
+            "Newsfeed",
+            "Saved",
+            "One",
+            "Two",
+            "Other books",
+            "Three",
+            "Quotes"
+        ]
+    );
+    assert_eq!(sections[5].parent, Some(4));
+    assert!(other.edit_folder(Delete(sections[2].id)).is_err());
+    db.edit_folder(Delete(conflict))?;
+    assert_eq!(db.sources(true)?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn article_recovers_editorial_pictures_in_order_without_ads_or_duplicate_leads() -> Result<()> {
+    use model::Part;
+    let base = parse::url("https://example.org/story")?;
+    let feed = Arc::new(parse::FeedOrigin::new(&base, false));
+    let text =
+        "This is enough ordinary text to keep the paragraph visible in the article. ".repeat(6);
+    let html = format!(
+        r#"<html><head><meta property="og:image" content="/cover.jpg"></head><body>
+        <nav><img src="/menu.jpg"></nav>
+        <article><p>Intro. {text}</p>
+        <figure><picture><source type="image/avif" srcset="/skip.avif">
+        <source srcset="small.jpg 320w, /scene.jpg?resize=1024,600 1024w, big.jpg 3600w">
+        <img src="data:image/gif;base64,R0lGODlh"></picture>
+        <figcaption>Caption.</figcaption></figure>
+        <div class="story-ad-container"><img src="/bad1.jpg"></div>
+        <div data-ad-slot="123"><img src="/bad2.jpg"></div>
+        <aside><img src="/bad3.jpg"></aside>
+        <img src="/bad4.jpg" width="1"><img src="https://foo.doubleclick.net/bad5.png">
+        <img class="avatar" src="/bad6.jpg"><img src="/tracking/pixel.gif">
+        <img src="/scene.jpg?w=1024"><img src="http://127.0.0.1/internal.png">
+        <p>Middle. {text}</p>
+        <img data-lazy-src="/animated.gif" src="/placeholder.jpg">
+        <p>Last. {text}</p>
+        <figure><picture><source data-srcset="/final.webp 1200w"></picture></figure>
+        </article><div class="related-posts"><img src="/more.jpg"></div></body></html>"#
+    );
+    let lead = feed.resource("https://example.org/cover.jpg?w=600".to_owned());
+    let parts = page::extract(&html, &base, &feed, lead.as_ref())?;
+    let order: Vec<_> = parts
+        .iter()
+        .map(|part| match part {
+            Part::Image { src } => src
+                .url
+                .strip_prefix("https://example.org/")
+                .unwrap_or(&src.url),
+            Part::Text { text } => text.split_whitespace().next().unwrap(),
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "cover.jpg",
+            "Intro.",
+            "scene.jpg?resize=1024,600",
+            "Caption.",
+            "Middle.",
+            "animated.gif",
+            "Last.",
+            "final.webp"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn article_uses_feed_lead_only_when_missing() -> Result<()> {
+    use model::Part;
+    let base = parse::url("https://example.org/feed")?;
+    let feed = Arc::new(parse::FeedOrigin::new(&base, false));
+    let mut parts = vec![Part::Text {
+        text: "Paragraph".into(),
+    }];
+    page::add_lead(
+        &mut parts,
+        feed.resource("https://example.org/ads/banner.jpg".into())
+            .as_ref(),
+        &Default::default(),
+    );
+    assert_eq!(parts.len(), 1);
+    let lead = feed
+        .resource("https://example.org/photo?id=3".into())
+        .unwrap();
+    page::add_lead(&mut parts, Some(&lead), &Default::default());
+    assert_eq!(parts[0], Part::Image { src: lead });
+    Ok(())
+}
+
+#[test]
+fn article_keeps_the_visible_cover_and_distinct_gallery_images() -> Result<()> {
+    use model::Part;
+    let base = parse::url("https://example.org/news/story")?;
+    let feed = Arc::new(parse::FeedOrigin::new(&base, false));
+    let words = "Enough text to keep this paragraph in the extracted article. ".repeat(8);
+    let html = format!(
+        r##"<html><head>
+        <meta property="og:image" content="/wp-content/uploads/cover-1200x630.png">
+        </head><body><a class="sr-only" href="#main">Skip to content</a>
+        <article id="main"><header><p>Introduction. {words}</p>
+        <div class="overflow-hidden"><a href="/wp-content/uploads/cover.png">
+          <img class="object-cover hidden" src="/wp-content/uploads/cover-640x400.png">
+          <img class="intro-image" src="/wp-content/uploads/cover-1152x648.png">
+        </a></div></header>
+        <p>{words}</p>
+        <figure><img src="/wp-content/uploads/shot-1024x560.png?id=1"></figure>
+        <figure><img src="/wp-content/uploads/shot-1024x560.png?id=2"></figure>
+        <p>{words}</p>
+        <div class="author-mini-bio"><img src="/portrait.jpg"></div>
+        <div class="component-most-read"><img src="/teaser.jpg"></div>
+        </article></body></html>"##
+    );
+    let lead = feed.resource("https://example.org/wp-content/uploads/cover.png?w=900".into());
+    let parts = page::extract(&html, &base, &feed, lead.as_ref())?;
+    let images: Vec<_> = parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text { text } => {
+                assert!(!text.contains("Skip to content"));
+                None
+            }
+            Part::Image { src } => Some(src.url.as_str()),
+        })
+        .collect();
+    assert_eq!(
+        images,
+        [
+            "https://example.org/wp-content/uploads/cover-1152x648.png",
+            "https://example.org/wp-content/uploads/shot-1024x560.png?id=1",
+            "https://example.org/wp-content/uploads/shot-1024x560.png?id=2",
+        ]
+    );
+    Ok(())
+}
+
+fn story_images(body: &str, cover: &str, lead: &str) -> Result<Vec<String>> {
+    let base = parse::url("https://example.org/story")?;
+    let feed = Arc::new(parse::FeedOrigin::new(&base, false));
+    let words = "A paragraph of ordinary text that a reader should keep. ".repeat(10);
+    let html = format!(
+        r#"<html><head><meta property="og:image" content="{cover}"></head>
+        <body class="ads-enabled site promo-bar-active"><div class="has-sidebar"><div id="post-share-wrapper">
+        <div id="page" class="ads-enabled"><article class="post type-post category-advertising tag-social promo">
+        <p>Introduction.</p>{body}<p>{words}</p><p>{words}</p>
+        <div class="more-stories"><a href="/more"><img src="/recommendation.png"></a></div>
+        <div><a href="/other"><figure><img src="/another.jpg"></figure>Other story</a></div>
+        </article></div></div></div></body></html>"#
+    );
+    let lead = parse::link(&base, lead).and_then(|s| feed.resource(s));
+    Ok(page::extract(&html, &base, &feed, lead.as_ref())?
+        .into_iter()
+        .filter_map(|part| {
+            if let model::Part::Image { src } = part {
+                Some(src.url)
+            } else {
+                None
+            }
+        })
+        .collect())
+}
+
+#[test]
+fn article_filters_images_before_recovery_and_noscript_replacement() -> Result<()> {
+    let images = story_images(
+        r#"
+        <div class="no-sidebar"><figure><img src="/story.jpg"></figure></div>
+        <img src="data:image/gif;base64,AA"><noscript><img src="/another-photo.jpg"></noscript>
+        <img src="/good.png"><noscript><img class="ad-unit" src="/offer.jpg"></noscript>
+        <img src="/blank.gif"><noscript><img class="ad-unit" src="/bad.jpg"></noscript>
+        <div class="ad-unit"><div class="entry-content"><img src="/ad.png"></div></div>
+        <div class="entry-content ad-unit"><img src="/ad2.png"></div>
+        <div class="more-stories"><article><figure><img src="/teaser.jpg"></figure><p>More.</p></article></div>
+        <img src="/blank.gif"><noscript><picture><source hidden srcset="/hidden.webp"><img src="/fallback.jpg"></picture></noscript>
+        <div class="hidden"><figure><img src="/hidden.jpg"></figure></div>
+        <div style="display:none !important"><img src="/css.png"></div>
+        <img style="opacity:0; width: 1px" src="/invisible.jpg">
+        <section class="popular-stories"><figure><img src="/popular.jpg"><figcaption><a href="/other">Read this</a></figcaption></figure></section>
+        <img style="width: 1PX!important" src="/css-pixel.jpg">
+        <img height="1PX" src="/attr-pixel.png">
+        <div class="author-bio"><img src="/portrait.png"></div>
+        <figure><img src="/track/race.jpg"></figure>
+        "#,
+        "",
+        "",
+    )?;
+    assert_eq!(
+        images,
+        [
+            "https://example.org/story.jpg",
+            "https://example.org/another-photo.jpg",
+            "https://example.org/good.png",
+            "https://example.org/fallback.jpg",
+            "https://example.org/track/race.jpg"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn responsive_layouts_and_lazy_styles_keep_real_photos() -> Result<()> {
+    let body = r#"
+        <div class="no-ads ad-free has-ads hide-ads without-ads">
+        <figure><div style="height:0;padding-bottom:56.25%"><img style="width:100%;height:100%" src="/ratio.png"></div></figure>
+        <figure class="promo-image"><img style="width:0;height:0;min-width:100%;min-height:100%" src="/next.jpg"></figure>
+        <figure class="hidden md:grid"><img style="opacity:0" src="/fade.jpg"></figure>
+        <figure class="hidden md:inline-block"><img src="/large.jpg"></figure>
+        <figure class="ad-unit"><img src="/bad.jpg"></figure>
+        <figure class="article-teaser-image"><span class="lazy"><img src="data:image/gif;base64,AAA"></span>
+        <noscript><img src="/wrapped.jpg"></noscript></figure>
+        <figure><span class="lazy"><img src="/blank.gif"></span><noscript><img class="ad-unit" src="/no.jpg"></noscript></figure>
+        </div>"#;
+    assert_eq!(
+        story_images(body, "", "")?,
+        [
+            "https://example.org/ratio.png",
+            "https://example.org/next.jpg",
+            "https://example.org/fade.jpg",
+            "https://example.org/large.jpg",
+            "https://example.org/wrapped.jpg"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn feed_artwork_falls_back_from_unsupported_mime_and_extensions() -> Result<()> {
+    let base = parse::url("https://example.org/feed")?;
+    let rss = r#"<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"><channel><title>Photos</title>
+      <item><title>Entry</title><media:thumbnail url="https://example.org/skip.svg"/>
+      <media:content url="https://example.org/skip" type="image/avif"/>
+      <media:content url="https://example.org/skip.avif" type="image/jpeg"/>
+      <media:content url="https://example.org/right.gif" type="image/gif"/></item>
+      <item><title>Next</title><enclosure url="https://example.org/skip" type="image/heic" length="300"/>
+      <description><![CDATA[<img src="/inline.jpg">]]></description></item></channel></rss>"#;
+    let entries = parse::feed(rss.as_bytes(), &base)?.entries;
+    assert_eq!(
+        entries[0].thumb.as_deref(),
+        Some("https://example.org/right.gif")
+    );
+    assert_eq!(entries[0].lead, entries[0].thumb);
+    assert_eq!(
+        entries[1].lead.as_deref(),
+        Some("https://example.org/inline.jpg")
+    );
+    Ok(())
+}
+
+#[test]
+fn responsive_covers_match_feed_and_page_metadata() -> Result<()> {
+    for (body, expected) in [
+        (
+            r#"<picture><source type="IMAGE/AVIF; version=1" srcset="/unsupported">
+        <source type="image/webp" data-lazy-srcset="/cover.webp 1200w">
+        <img src="/cover.jpg"></picture>"#,
+            "https://example.org/cover.webp",
+        ),
+        (
+            r#"<img src="/cover.jpg" srcset="/cover-large.jpg 1200w">"#,
+            "https://example.org/cover-large.jpg",
+        ),
+        (
+            r#"<img src="/cover.jpg" data-lazy=" True " data-srcset="/cover.jpg?w=1000&amp;q=80 1000w">"#,
+            "https://example.org/cover.jpg?w=1000&q=80",
+        ),
+    ] {
+        assert_eq!(
+            story_images(body, "/cover.jpg?quality=70", "/cover.jpg")?,
+            [expected]
+        );
+        assert_eq!(story_images(body, "", "/cover.jpg")?, [expected]);
+    }
+    let bbc = "https://ichef.bbci.co.uk/ace/standard/";
+    assert_eq!(
+        story_images(
+            &format!(r#"<img src="{bbc}976/cpsprodpb/a.jpg">"#),
+            "",
+            &format!("{bbc}240/cpsprodpb/a.jpg")
+        )?,
+        [format!("{bbc}976/cpsprodpb/a.jpg")]
+    );
+    let wp = "/wp-content/uploads/";
+    assert_eq!(
+        story_images(
+            &format!(
+                r#"<img src="{wp}file-scaled-800x600.JPG?id=1"><img src="{wp}file.JPG?id=2">"#
+            ),
+            &format!("{wp}file.jpg.webp?id=1&amp;q=80&amp;ssl=1&amp;strip=all"),
+            ""
+        )?
+        .len(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn earlier_page_images_do_not_exhaust_the_story_budget() -> Result<()> {
+    let base = parse::url("https://example.org/story")?;
+    let feed = Arc::new(parse::FeedOrigin::new(&base, false));
+    let html = format!(
+        "<html><body><div>{}</div><article><p>{}</p><figure><img src='/editorial.jpg'></figure></article></body></html>",
+        "<img src='/menu.jpg'>".repeat(520),
+        "Substantial story content. ".repeat(100)
+    );
+    let parts = page::extract(&html, &base, &feed, None)?;
+    assert!(
+        parts
+            .iter()
+            .any(|p| matches!(p, model::Part::Image {src} if src.url.ends_with("/editorial.jpg")))
+    );
+    Ok(())
+}
+
+#[test]
+fn feed_enclosures_accept_editorial_paths_but_reject_blocked_hosts() -> Result<()> {
+    let base = parse::url("https://example.org/feed")?;
+    for path in [
+        "/track/sports.jpg",
+        "/avatars/reader.png",
+        "/logo.jpg",
+        "https://ad.doubleclick.net/file.png",
+    ] {
+        let rss = format!(
+            r#"<rss version="2.0"><channel><title>Photos</title><item><title>Art</title>
+        <enclosure url="{path}" length="300" type="image/png"/></item></channel></rss>"#
+        );
+        let items = parse::feed(rss.as_bytes(), &base)?;
+        assert_eq!(
+            items.entries[0].lead.is_some(),
+            path.starts_with('/'),
+            "{path}"
+        );
+    }
     Ok(())
 }

@@ -266,37 +266,403 @@ pub fn opml(input: &str) -> Result<Subscriptions> {
     Ok(Subscriptions { outlines, skipped })
 }
 
-pub fn image_src(node: &NodeRef<'_>, base: &Url) -> Option<String> {
-    if ["width", "height"].iter().any(|k| {
-        node.attr(k)
-            .and_then(|n| n.parse::<u32>().ok())
-            .is_some_and(|n| n <= 2)
-    }) {
-        return None;
-    }
-    for attr in [
-        "data-src",
-        "data-original",
-        "data-lazy-src",
-        "src",
-        "srcset",
-        "data-srcset",
-    ] {
-        if let Some(src) = node.attr(attr) {
-            let raw = if attr.ends_with("srcset") {
-                src.split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim_end_matches(',')
-            } else {
-                &src
-            };
-            if let Some(found) = link(base, raw) {
-                return Some(found);
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaScope {
+    #[default]
+    Visible,
+    Decorative,
+    Blocked,
+}
+
+pub fn story_body(node: &NodeRef<'_>, class: &str) -> bool {
+    node.attr("itemprop").as_deref() == Some("articleBody")
+        || class.split_ascii_whitespace().any(|s| {
+            matches!(
+                s,
+                "entry-content"
+                    | "article-body"
+                    | "article-content"
+                    | "post-content"
+                    | "story-body"
+                    | "story-content"
+            )
+        })
+}
+
+fn tiny(value: &str) -> bool {
+    let size = value.trim().to_ascii_lowercase();
+    size.strip_suffix("px")
+        .unwrap_or(&size)
+        .trim()
+        .parse::<f32>()
+        .is_ok_and(|n| n <= 2.)
+}
+
+fn declarations(style: &str) -> impl Iterator<Item = (&str, &str)> {
+    style
+        .split(';')
+        .filter_map(|field| field.split_once(':'))
+        .map(|(key, value)| {
+            (
+                key.trim(),
+                value.split('!').next().unwrap_or_default().trim(),
+            )
+        })
+}
+
+// Aspect-ratio wrappers often have height zero. Check the actual image,
+// accounting for publishers that stretch a 0 x 0 box with min-width/height.
+fn tiny_image(img: &NodeRef<'_>) -> bool {
+    let style = img.attr("style").unwrap_or_default();
+    [("width", "min-width"), ("height", "min-height")]
+        .iter()
+        .any(|(dimension, minimum)| {
+            let mut small = img.attr(dimension).is_some_and(|n| tiny(&n));
+            for (key, value) in declarations(&style) {
+                if key.eq_ignore_ascii_case(dimension) {
+                    small = tiny(value);
+                } else if key.eq_ignore_ascii_case(minimum) && !value.is_empty() && !tiny(value) {
+                    return false;
+                }
+            }
+            small
+        })
+}
+
+fn hidden_class(class: &str) -> bool {
+    let mut hidden = false;
+    let mut responsive = false;
+    for token in class.split_ascii_whitespace() {
+        match token {
+            "visually-hidden" | "sr-only" => return true,
+            "hidden" => hidden = true,
+            _ => {
+                responsive |= matches!(
+                    token.rsplit_once(':'),
+                    Some((
+                        _,
+                        "block" | "flex" | "grid" | "inline" | "inline-block" | "inline-flex"
+                    ))
+                )
             }
         }
     }
-    None
+    hidden && !responsive
+}
+
+impl MediaScope {
+    pub fn enter(self, node: &NodeRef<'_>, name: &str, class: &str) -> Self {
+        if self == Self::Blocked
+            || matches!(name, "nav" | "aside" | "footer" | "form" | "iframe")
+            || node.has_attr("hidden")
+            || node.has_attr("data-ad-slot")
+            || node
+                .attr("aria-hidden")
+                .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+            || node
+                .attr("aria-label")
+                .is_some_and(|s| s.eq_ignore_ascii_case("advertisement"))
+            || hidden_class(class)
+            || node.attr("style").is_some_and(|style| {
+                declarations(&style).any(|(key, value)| {
+                    (key.eq_ignore_ascii_case("display") && value.eq_ignore_ascii_case("none"))
+                        || (key.eq_ignore_ascii_case("visibility")
+                            && value.eq_ignore_ascii_case("hidden"))
+                })
+            })
+        {
+            return Self::Blocked;
+        }
+        // Layout names and tags on a story can describe its topic. Only
+        // reset class-name guesses here, never an explicit ad or hidden parent.
+        if matches!(name, "html" | "body" | "main") {
+            return Self::Visible;
+        }
+        let boundary = name == "article"
+            || node.attr("role").as_deref() == Some("article")
+            || story_body(node, class);
+        let mut scope = if boundary { Self::Visible } else { self };
+        for attr in [class, &node.attr("id").unwrap_or_default()] {
+            for word in attr.split_ascii_whitespace() {
+                let word = word.to_ascii_lowercase();
+                if matches!(
+                    word.as_str(),
+                    "ad-unit"
+                        | "ad-slot"
+                        | "ad-container"
+                        | "adslot"
+                        | "adunit"
+                        | "adsbygoogle"
+                        | "more-stories"
+                        | "popular-stories"
+                        | "popular-posts"
+                        | "most-read"
+                        | "read-next"
+                        | "also-read"
+                        | "related-posts"
+                        | "related-stories"
+                        | "recommended-posts"
+                ) {
+                    return Self::Blocked;
+                }
+                if boundary
+                    || word.starts_with("category-")
+                    || word.starts_with("tag-")
+                    || matches!(
+                        word.as_str(),
+                        "has-sidebar"
+                            | "no-sidebar"
+                            | "content-sidebar-wrap"
+                            | "no-ads"
+                            | "has-ads"
+                            | "ad-free"
+                            | "without-ads"
+                            | "hide-ads"
+                            | "ads-disabled"
+                            | "promo-image"
+                            | "article-teaser-image"
+                    )
+                {
+                    continue;
+                }
+                if word
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|part| {
+                        matches!(
+                            part,
+                            "ad" | "ads"
+                                | "advert"
+                                | "advertising"
+                                | "advertisement"
+                                | "adslot"
+                                | "adunit"
+                                | "adsbygoogle"
+                                | "sponsored"
+                                | "promo"
+                                | "tracking"
+                                | "related"
+                                | "recommended"
+                                | "recommendations"
+                                | "sidebar"
+                                | "avatar"
+                                | "comments"
+                                | "social"
+                                | "share"
+                                | "sharing"
+                                | "newsletter"
+                                | "byline"
+                                | "author"
+                                | "bio"
+                                | "trending"
+                                | "teaser"
+                        )
+                    })
+                {
+                    scope = Self::Decorative;
+                }
+            }
+        }
+        scope
+    }
+}
+
+fn supported_image_type(mime: &str) -> bool {
+    matches!(
+        mime.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "image/jpg"
+            | "image/jpeg"
+            | "image/png"
+            | "image/webp"
+            | "image/gif"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+    )
+}
+
+fn feed_image_link(base: &Url, value: &str) -> Option<String> {
+    let link = link(base, value)?;
+    let target = url(&link).ok()?;
+    let host = target.host_str()?.trim_end_matches('.');
+    if [
+        "doubleclick.net",
+        "googlesyndication.com",
+        "google-analytics.com",
+        "gravatar.com",
+        "scorecardresearch.com",
+        "taboola.com",
+        "outbrain.com",
+    ]
+    .iter()
+    .any(|domain| host == *domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.')))
+    {
+        return None;
+    }
+    let path = target.path().to_ascii_lowercase();
+    if path.split('/').any(|s| {
+        matches!(
+            s,
+            "ad" | "ads" | "adserver" | "advertising" | "tracking" | "pixel"
+        )
+    }) {
+        return None;
+    }
+    let file = path.rsplit('/').next()?;
+    if file.ends_with(".svg")
+        || matches!(file.rsplit('.').next()?, "avif" | "jxl" | "heic" | "heif")
+        || matches!(
+            file.split('.').next()?,
+            "pixel"
+                | "spacer"
+                | "transparent"
+                | "blank"
+                | "placeholder"
+                | "loading"
+                | "spinner"
+                | "1x1"
+                | "tracking"
+                | "beacon"
+        )
+    {
+        return None;
+    }
+    Some(link)
+}
+
+// Explicit media in a feed can legitimately use e.g. /avatars/ or logo.png.
+// Ignore those decorative names only when inferring images from page HTML.
+pub fn image_link(base: &Url, value: &str) -> Option<String> {
+    let link = feed_image_link(base, value)?;
+    let path = link.split(['?', '#']).next()?.to_ascii_lowercase();
+    let file = path.rsplit('/').next()?;
+    if path.split('/').any(|s| matches!(s, "avatar" | "avatars"))
+        || file.starts_with("share_")
+        || file.split('.').next() == Some("logo")
+    {
+        return None;
+    }
+    Some(link)
+}
+
+fn responsive(node: &NodeRef<'_>, base: &Url, attr: &str) -> Option<String> {
+    // Prefer the smallest source that covers the renderer's 1000px width.
+    let set = node.attr(attr)?;
+    // A comma can be part of the URL (e.g. ?resize=1024,600).
+    let mut remaining = set.as_ref();
+    let mut best = None;
+    while !remaining.is_empty() {
+        remaining = remaining.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        let end = remaining
+            .find(char::is_whitespace)
+            .unwrap_or(remaining.len());
+        // Some feeds omit the space between descriptorless candidates.
+        // Do not split CDN transforms or comma-separated query parameters.
+        let end = remaining[..end]
+            .find(',')
+            .filter(|&i| {
+                let first = &remaining[..i];
+                !first.contains('?')
+                    && matches!(
+                        first.rsplit('.').next(),
+                        Some("jpg" | "png" | "webp" | "jpeg" | "gif")
+                    )
+            })
+            .map_or(end, |i| i + 1);
+        let (src, tail) = remaining.split_at(end);
+        let (descriptor, rest) = if src.ends_with(',') {
+            ("", tail)
+        } else {
+            tail.split_once(',').unwrap_or((tail, ""))
+        };
+        remaining = rest;
+        let width = descriptor
+            .trim()
+            .strip_suffix('w')
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1000);
+        let key = (width < 1000, width.abs_diff(1000));
+        if best.as_ref().is_none_or(|(prev, _)| key < *prev)
+            && let Some(url) = image_link(base, src.trim_end_matches(','))
+        {
+            best = Some((key, url));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+pub fn image_src(node: &NodeRef<'_>, base: &Url) -> Option<String> {
+    if tiny_image(node) {
+        return None;
+    }
+    let single = |attr: &str| {
+        let raw = node.attr(attr)?;
+        if attr == "data-lazy"
+            && matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "true" | "false" | "1" | "0"
+            )
+        {
+            return None;
+        }
+        image_link(base, &raw)
+    };
+    if let Some(src) = [
+        "data-src",
+        "data-original",
+        "data-lazy-src",
+        "data-original-src",
+        "data-lazy",
+    ]
+    .into_iter()
+    .find_map(single)
+    {
+        return Some(src);
+    }
+    if let Some(src) =
+        responsive(node, base, "data-srcset").or_else(|| responsive(node, base, "data-lazy-srcset"))
+    {
+        return Some(src);
+    }
+    let fallback = single("src");
+    // A responsive still must not replace an animated original.
+    if fallback.as_ref().is_some_and(|s| {
+        s.split('?')
+            .next()
+            .is_some_and(|p| p.to_ascii_lowercase().ends_with(".gif"))
+    }) {
+        return fallback;
+    }
+    responsive(node, base, "srcset")
+        .or_else(|| {
+            let parent = node.parent()?;
+            if parent.node_name().as_deref() != Some("picture") {
+                return None;
+            }
+            parent
+                .children_it(false)
+                .filter(|child| {
+                    child.node_name().as_deref() == Some("source")
+                        && MediaScope::Visible.enter(
+                            child,
+                            "source",
+                            &child.attr("class").unwrap_or_default(),
+                        ) == MediaScope::Visible
+                        && child.attr("type").is_none_or(|mime| {
+                            mime.trim().is_empty() || supported_image_type(&mime)
+                        })
+                })
+                .find_map(|source| {
+                    responsive(&source, base, "data-srcset")
+                        .or_else(|| responsive(&source, base, "data-lazy-srcset"))
+                        .or_else(|| responsive(&source, base, "srcset"))
+                        .or_else(|| image_link(base, &source.attr("src")?))
+                })
+        })
+        .or(fallback)
 }
 
 fn paragraphs(text: &str) -> String {
@@ -319,6 +685,21 @@ fn fragment(html: &str, base: &Url) -> (String, Option<String>) {
         .select("img")
         .nodes()
         .iter()
+        .filter(|node| {
+            node.ancestors_it(Some(16))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .chain([**node])
+                .fold(MediaScope::Visible, |scope, n| {
+                    scope.enter(
+                        &n,
+                        &n.node_name().unwrap_or_default(),
+                        &n.attr("class").unwrap_or_default(),
+                    )
+                })
+                == MediaScope::Visible
+        })
         .find_map(|n| image_src(n, base));
     (paragraphs(&doc.formatted_text()), image)
 }
@@ -386,11 +767,11 @@ fn item(entry: Entry, base: &Url) -> Item {
         .media
         .iter()
         .flat_map(|m| &m.thumbnails)
-        .find_map(|t| link(base, &t.image.uri));
+        .find_map(|t| feed_image_link(base, &t.image.uri));
     let media = entry.media.iter().flat_map(|m| &m.content).find_map(|m| {
         let src = m.url.as_ref()?;
         if let Some(kind) = &m.content_type {
-            if !kind.to_string().starts_with("image/") {
+            if !supported_image_type(kind.as_ref()) {
                 return None;
             }
         } else if matches!(
@@ -399,18 +780,16 @@ fn item(entry: Entry, base: &Url) -> Item {
         ) {
             return None;
         }
-        link(base, src.as_str())
+        feed_image_link(base, src.as_str())
     });
     let enclosure = entry
         .links
         .iter()
         .filter(|l| {
             l.rel.as_deref() == Some("enclosure")
-                && l.media_type
-                    .as_deref()
-                    .is_some_and(|m| m.starts_with("image/"))
+                && l.media_type.as_deref().is_some_and(supported_image_type)
         })
-        .find_map(|l| link(base, &l.href));
+        .find_map(|l| feed_image_link(base, &l.href));
     let large = media.or(enclosure).or(image).or(extra);
     let published = entry
         .published

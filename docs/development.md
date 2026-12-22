@@ -12,7 +12,7 @@ cargo build --locked --release
 python3 tests/two_windows.py target/release/diurnal
 ```
 
-Rust tests use temporary databases and a loopback HTTP server. The Python test exercises two live readers, the Saved reminder, early keys and delayed graphics replies in pseudo-terminals. CI also runs `cargo audit` against the lockfile. The installer test uses a temporary home directory and a local substitute for the release download. It checks first install, upgrades, a custom directory, failed downloads, bad checksums and symlink handling.
+Rust tests use temporary databases and a loopback HTTP server. The Python test exercises two live readers, folder edits, the Saved reminder, GIF playback, early keys and delayed graphics replies in pseudo-terminals. CI also runs `cargo audit` against the lockfile. The installer test uses a temporary home directory and a local substitute for the release download. It checks first install, upgrades, a custom directory, failed downloads, bad checksums and symlink handling.
 
 To run it locally, copy the binary to an asset name that matches your machine. For example, on an Apple silicon Mac run
 

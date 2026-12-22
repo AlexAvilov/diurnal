@@ -25,6 +25,7 @@ pub struct Config {
     pub saved_reminder: usize,
     pub preview_lines: u16,
     pub images: bool,
+    pub animate_gifs: bool,
     pub image_protocol: Option<ImageProtocol>,
 }
 
@@ -35,6 +36,7 @@ impl Default for Config {
             saved_reminder: 200,
             preview_lines: 10,
             images: true,
+            animate_gifs: true,
             image_protocol: None,
         }
     }

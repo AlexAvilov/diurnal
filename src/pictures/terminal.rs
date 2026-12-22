@@ -291,7 +291,26 @@ impl Input {
         Ok(())
     }
 
-    pub fn next(&mut self) -> std::io::Result<Option<Event>> {
+    pub fn discard_typeahead(&mut self) {
+        self.events.retain(|event| {
+            matches!(event, Event::Key(key) if key.code == KeyCode::Char('c')
+                && key.modifiers.contains(ratatui::crossterm::event::KeyModifiers::CONTROL))
+        });
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        if !self.events.is_empty()
+            || !self.bytes.is_empty()
+            || self.resized.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        let input = stdin();
+        let mut fds = [PollFd::new(&input, PollFlags::IN)];
+        !matches!(poll(&mut fds, Some(&Default::default())), Ok(0))
+    }
+
+    pub fn next(&mut self, wait: Duration) -> std::io::Result<Option<Event>> {
         if self
             .resized
             .swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -300,7 +319,12 @@ impl Input {
             return Ok(Some(Event::Resize(s.columns, s.rows)));
         }
         if self.events.is_empty() {
-            self.pump(Duration::from_millis(25))?;
+            // Do not shorten the disambiguation timeout for an ESC sequence.
+            self.pump(if self.bytes.is_empty() {
+                wait
+            } else {
+                Duration::from_millis(25)
+            })?;
         }
         Ok(self.events.pop_front())
     }
