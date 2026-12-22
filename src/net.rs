@@ -62,7 +62,13 @@ impl Http {
     fn new(dns: Arc<dyn Resolve>) -> reqwest::Result<Self> {
         let client = |allow_local| {
             Client::builder()
-                .user_agent("Diurnal/0.1 (terminal RSS reader)")
+                .user_agent(concat!(
+                    "Diurnal/",
+                    env!("CARGO_PKG_VERSION_MAJOR"),
+                    ".",
+                    env!("CARGO_PKG_VERSION_MINOR"),
+                    " (terminal RSS reader)"
+                ))
                 .referer(false)
                 .no_proxy() // A proxy could resolve the destination independently.
                 .dns_resolver(Arc::new(Resolver {
