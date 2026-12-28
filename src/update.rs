@@ -334,6 +334,10 @@ mod tests {
     use serde_json::json;
     use std::os::unix::fs::symlink;
 
+    // On Linux, a parallel probe can briefly inherit another test's open
+    // writer and cause ETXTBSY when that test executes its staged file.
+    static PROBES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     const NEXT: &[u8] = b"#!/bin/sh\n[ \"$1\" = --version ] && echo 'diurnal 99.10.0'\n";
 
     fn installation() -> Result<tempfile::TempDir> {
@@ -417,6 +421,7 @@ mod tests {
 
     #[test]
     fn update_is_verified_and_replaced_without_changing_open_files() -> Result<()> {
+        let _probe = PROBES.lock().unwrap();
         let dir = installation()?;
         let dest = dir.path().join("diurnal");
         let mut prior = File::open(&dest)?;
@@ -443,6 +448,7 @@ mod tests {
 
     #[test]
     fn invalid_releases_and_download_failures_keep_the_working_copy() -> Result<()> {
+        let _probe = PROBES.lock().unwrap();
         let dir = installation()?;
         let dest = dir.path().join("diurnal");
         for (field, value) in [
@@ -501,6 +507,7 @@ mod tests {
 
     #[test]
     fn a_local_edit_or_removed_receipt_cancels_a_download() -> Result<()> {
+        let _probe = PROBES.lock().unwrap();
         for remove_receipt in [false, true] {
             let dir = installation()?;
             let dest = dir.path().join("diurnal");
@@ -537,6 +544,7 @@ mod tests {
 
     #[test]
     fn updates_respect_ownership_receipts_and_other_writers() -> Result<()> {
+        let _probe = PROBES.lock().unwrap();
         let dir = installation()?;
         let dest = dir.path().join("diurnal");
         let receipt = dir.path().join(".diurnal-release");
