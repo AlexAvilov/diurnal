@@ -483,13 +483,18 @@ mod tests {
 fn fragmented_probe_and_typed_events_stay_separate() {
     use ratatui::crossterm::event::KeyModifiers;
     let mut input = Input::default();
-    for &b in b"q\x1b_Gi=31,e=T,U=1;OK\x1b\\\x1b[B\x1b[6;18;9t\x1b[?62;4c\x1bOQ" {
+    for &b in b"q\x1b_Gi=31,e=T,U=1;OK\x1b\\\x1b[B\x1b[6;18;9t\x1b[?62;4c\x1bOQ\x1b[15~" {
         input.push(b);
     }
     let graphics = parse_reply(&input.reply).unwrap();
     assert_eq!(graphics.cell, Some((9, 18)));
     assert_eq!(graphics.protocol, Kitty);
-    for code in [KeyCode::Char('q'), KeyCode::Down, KeyCode::F(2)] {
+    for code in [
+        KeyCode::Char('q'),
+        KeyCode::Down,
+        KeyCode::F(2),
+        KeyCode::F(5),
+    ] {
         assert_eq!(input.events.pop_front(), Some(Event::Key(code.into())));
     }
     for b in "\x1b[200~🍋\x1b[201~\x1b[1;2B".bytes() {

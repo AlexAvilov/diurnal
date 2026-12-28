@@ -163,6 +163,48 @@ pub fn get(resource: &Resource) -> Result<Response> {
     http()?.get(resource)
 }
 
+fn release_host(url: &Url, redirected: bool) -> bool {
+    if url.scheme() != "https" || url.port().is_some() {
+        return false;
+    }
+    match url.host_str() {
+        Some("api.github.com") => !redirected,
+        Some("github.com") => true,
+        Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => {
+            redirected
+        }
+        _ => false,
+    }
+}
+
+// Only binary downloads may redirect to GitHub's asset storage.
+pub fn release_bytes(address: &str, max: u64) -> Result<Vec<u8>> {
+    let mut url = parse::url(address)?;
+    for step in 0..4 {
+        ensure!(release_host(&url, step > 0), "Unexpected release host");
+        let response = http()?
+            .public
+            .get(url.clone())
+            .send()
+            .map_err(|e| e.without_url())?;
+        if response.status() == StatusCode::OK {
+            return bytes(response, max);
+        }
+        ensure!(
+            url.host_str() != Some("api.github.com") && response.status().is_redirection(),
+            "GitHub returned HTTP {}",
+            response.status()
+        );
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .context("Missing release redirect")?
+            .to_str()?;
+        url = parse::url(url.join(location)?.as_str())?;
+    }
+    bail!("Too many release redirects")
+}
+
 pub fn fetch(source: &Source, retry: &mut i64) -> Result<Refresh> {
     fetch_with(http()?, source, retry)
 }

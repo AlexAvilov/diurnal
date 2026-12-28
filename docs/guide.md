@@ -58,6 +58,7 @@ Saved keeps the feed text and any article link even if you remove the feed. Whil
 | o | In Saved, switch between oldest and newest saves |
 | m then y | Mark the selected section read. Newsfeed covers every feed |
 | r | Refresh subscriptions |
+| F5 | While browsing, [update Diurnal](install.md#update-or-remove) for the next launch |
 | f or Enter in a story | Fetch the article when a link is available |
 | n / p | While reading, open the next or previous story |
 | b | While reading, open the article in your browser |

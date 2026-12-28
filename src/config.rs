@@ -21,6 +21,7 @@ pub enum ImageProtocol {
 #[derive(Deserialize, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub auto_update: bool,
     pub unread_only: bool,
     pub saved_reminder: usize,
     pub preview_lines: u16,
@@ -32,6 +33,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            auto_update: true,
             unread_only: false,
             saved_reminder: 200,
             preview_lines: 10,

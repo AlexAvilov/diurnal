@@ -9,6 +9,24 @@ use std::{
 use super::*;
 use crate::{parse::Outline, store::Store};
 
+#[test]
+fn release_redirects_stay_on_github_https() -> Result<()> {
+    let api = parse::url("https://api.github.com/repos/AlexAvilov/diurnal/releases/latest")?;
+    let asset = parse::url("https://release-assets.githubusercontent.com/asset")?;
+    assert!(release_host(&api, false) && !release_host(&api, true));
+    assert!(release_host(&asset, true) && !release_host(&asset, false));
+    for url in [
+        "http://github.com/asset",
+        "https://github.com:8080/asset",
+        "https://github.com.example/asset",
+        "https://127.0.0.1/asset",
+    ] {
+        let url = parse::url(url)?;
+        assert!(!release_host(&url, false) && !release_host(&url, true));
+    }
+    Ok(())
+}
+
 struct FixedDns {
     answers: Vec<SocketAddr>,
     calls: AtomicUsize,

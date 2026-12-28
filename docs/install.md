@@ -48,8 +48,16 @@ If Cargo is unavailable, both scripts use an existing `target/release/diurnal` b
 
 ## Update or remove
 
-Repeat the installation command to update. Check the installed version with `diurnal --version`.
+**Upgrading from v0.2.0 or earlier?** Run the [release installer](#from-a-release) once more to get built-in updates. Use the same `DIURNAL_INSTALL_DIR` if you chose a custom directory. Older versions don’t recognize the new setting, so upgrade before editing your configuration.
 
-To uninstall a default installation, run `rm ~/.local/bin/diurnal`. Your [settings and library](settings.md#local-files) stay in place.
+The release installer puts a small receipt named `.diurnal-release` beside the executable. While you read, Diurnal checks GitHub for a newer stable release once a day. It checks the download’s size and SHA-256 digest against GitHub’s release metadata and runs the new binary with `--version` before replacing the old one. Your open readers keep running until you quit.
+
+To check and install now, press **F5** in Feeds or Headlines, or run `diurnal update` in a shell. Wait for the update to finish, then reopen Diurnal. Check the installed version with `diurnal --version`.
+
+For manual updates only, set `auto_update = false` in [config.toml](settings.md) and restart. If you’re offline or quit before an update finishes, the next automatic attempt is due in 24 hours. Run `diurnal update` to retry immediately and see any errors.
+
+Built-in updates require a matching receipt and a directory you own with group and other write permissions turned off. Run Diurnal as your regular user. If you need a shared directory, rerun the installer to update manually. For an Arch package, use your AUR helper. For a standalone binary, download the new binary. For a local build, update the checkout and repeat `./install.sh --local`.
+
+To uninstall a default release installation, run `rm -f ~/.local/bin/diurnal ~/.local/bin/.diurnal-release`. Your [settings and library](settings.md#local-files) stay in place.
 
 [Reader guide](guide.md) · [Back to Diurnal](../README.md)

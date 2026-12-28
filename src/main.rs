@@ -7,6 +7,7 @@ mod paths;
 mod pictures;
 mod store;
 mod ui;
+mod update;
 mod worker;
 
 use std::{
@@ -73,6 +74,8 @@ fn start() -> Result<()> {
     let mut config_path = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "update" if env::args().len() == 2 => return update::command(),
+            "update" => bail!("Use diurnal update on its own"),
             "--config" | "-c" => {
                 config_path = Some(PathBuf::from(args.next().context("Missing config path")?))
             }
@@ -109,6 +112,7 @@ fn start() -> Result<()> {
                 println!(
                     "diurnal [-c FILE | --config FILE] [--import FILE.opml] [--add FEED_URL | --add-local LOCAL_URL] [--refresh-only]\n\
                     diurnal --export FILE.opml\n\
+                    diurnal update    Install the latest release for the next launch (F5 while browsing)\n\
                     diurnal --version | --licenses\n\
                     Config defaults to $XDG_CONFIG_HOME/diurnal/config.toml or ~/.config/diurnal/config.toml\n\
                     ?  Help    a  Subscribe    i/e  Import/export OPML    r  Refresh    s  Save/unsave    u  Filter    U  Mark unread    q  Quit\n\
@@ -352,6 +356,7 @@ fn run(
     let mut reader = Reader::new();
     reader.unread_only = config.unread_only;
     let mut pages = page::Pages::new();
+    let mut updates = update::Updates::new(config.auto_update);
     let mut ui = Controls {
         config,
         ..Controls::default()
@@ -453,6 +458,10 @@ fn run(
                 }
                 _ => continue,
             }
+            dirty = true;
+        }
+        if let Some(notice) = updates.poll() {
+            ui.update_notice = Some(notice);
             dirty = true;
         }
         dirty |= pics.poll_cell(events)?;
@@ -586,6 +595,11 @@ fn run(
                 }
                 Char('o') if ui.reminder_visible() => ReviewOldest,
                 Char('o') if browsing && reader.in_saved() => ToggleOldest,
+                F(5) if browsing => {
+                    ui.notice = Some(updates.request());
+                    dirty = true;
+                    continue;
+                }
                 F(2) => {
                     show_time = !show_time;
                     dirty = true;

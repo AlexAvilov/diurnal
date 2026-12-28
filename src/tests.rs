@@ -997,6 +997,28 @@ fn undo_read_survives_deferred_refresh_and_reopen_in_all_folders() -> Result<()>
 }
 
 #[test]
+fn update_notice_waits_for_a_visible_status_line() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let mut reader = Reader::new();
+    reader.update(headlines(1));
+    let mut pics = Pictures::new(PathBuf::new(), Default::default());
+    let mut ui = Controls {
+        timing: Some(1.0),
+        update_notice: Some("Updated · restart Diurnal"),
+        ..Controls::default()
+    };
+    let mut buf = Buffer::empty(Rect::new(0, 0, 34, 12));
+    reader.prompt = Some(('?', String::new()));
+    ui::render(&mut buf, &mut reader, &mut pics, &mut ui);
+    assert!(ui.notice.is_none());
+    reader.prompt = None;
+    ui::render(&mut buf, &mut reader, &mut pics, &mut ui);
+    let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+    assert!(text.contains("Updated · restart Diurnal"));
+    assert!(ui.update_notice.is_none());
+}
+
+#[test]
 fn shortcuts_close_without_acting_on_the_underlying_view() -> Result<()> {
     use ratatui::{buffer::Buffer, layout::Rect};
     let mut reader = Reader::new();

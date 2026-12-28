@@ -21,6 +21,8 @@ cp target/release/diurnal target/diurnal-macos-arm64
 tests/install.sh target/diurnal-macos-arm64
 ```
 
+The updater tests use local release fixtures and temporary executables. They cover the daily interval, manual checks, concurrent updates, bad downloads and version mismatches. For an end-to-end release check, use a disposable install directory and run `./diurnal update` from that directory. Check the next launch with `./diurnal --version`. The update client relies on GitHub’s SHA-256 asset digest, stable `vMAJOR.MINOR.PATCH` tags and the four asset names in CI.
+
 ## Dependency notices
 
 The binaries embed [LICENSE](../LICENSE) and [THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt). After changing dependencies, run the following from the checkout with Python 3.9 or newer and the CI Rust toolchain.

@@ -18,6 +18,8 @@ curl -fsSL --proto '=https' --proto-redir '=https' https://github.com/AlexAvilov
 
 Run `diurnal` to start reading. If your shell can’t find it, run `~/.local/bin/diurnal`.
 
+Installer copies check for updates daily while you read. Restart Diurnal to use an update. Press **F5** or run `diurnal update` to check now. [Manage updates](docs/install.md#update-or-remove)
+
 [Download a binary](https://github.com/AlexAvilov/diurnal/releases/latest) · [Build from source](docs/install.md#from-a-checkout)
 
 ## Start reading

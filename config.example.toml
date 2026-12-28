@@ -1,3 +1,7 @@
+# Release installer only. Check daily and install updates for the next launch.
+# Set to false to update manually with F5 or "diurnal update".
+auto_update = true
+
 # Start with only unread stories. Press u to switch while browsing.
 unread_only = false
 

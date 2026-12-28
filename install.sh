@@ -33,14 +33,19 @@ fetch_binary() {
     expected=$(awk -v name="$asset" '$2 == name {print $1}' "$tmp/SHA256SUMS")
     [ -n "$expected" ] || fail "Missing checksum for $asset."
     download "$asset" "$tmp/diurnal"
+    digest=$(checksum "$tmp/diurnal")
+    [ "$digest" = "$expected" ] || fail "Checksum mismatch. Discarding the download."
+}
+
+checksum() {
     if command -v sha256sum >/dev/null 2>&1; then
-        digest=$(sha256sum < "$tmp/diurnal")
+        sum=$(sha256sum < "$1")
     elif command -v shasum >/dev/null 2>&1; then
-        digest=$(shasum -a 256 < "$tmp/diurnal")
+        sum=$(shasum -a 256 < "$1")
     else
         fail "Install sha256sum or shasum to verify the download."
     fi
-    [ "${digest%% *}" = "$expected" ] || fail "Checksum mismatch. Discarding the download."
+    printf '%s\n' "${sum%% *}"
 }
 
 install_diurnal() {
@@ -68,10 +73,17 @@ install_diurnal() {
         [ -f "$dest" ] && [ -x "$dest" ] || fail "Refusing to replace $dest."
     fi
 
-    mkdir -p "$bin"
+    (umask go-w && mkdir -p "$bin")
+    receipt=$bin/.diurnal-release
+    if [ -L "$receipt" ] || [ -e "$receipt" ]; then
+        if [ -L "$receipt" ] || [ ! -f "$receipt" ] ||
+            ! grep -Eq '^diurnal [0-9]+\.[0-9]+\.[0-9]+ [0-9a-f]{64}$' "$receipt"; then
+            fail "Refusing to replace $receipt. Inspect it and move it aside before reinstalling."
+        fi
+    fi
     # Stage on the destination filesystem so upgrades use one atomic rename.
     tmp=$(mktemp -d "$bin/.diurnal.XXXXXXXX")
-    trap 'rm -f "$tmp/diurnal" "$tmp/SHA256SUMS"; rmdir "$tmp"' EXIT
+    trap 'rm -f "$tmp/diurnal" "$tmp/SHA256SUMS" "$tmp/receipt"; rmdir "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     if [ "${1:-}" = --local ]; then
         root=$(CDPATH='' cd "$(dirname "$0")" && pwd)
@@ -82,8 +94,35 @@ install_diurnal() {
     fi
     chmod 755 "$tmp/diurnal"
     version=$("$tmp/diurnal" --version) || fail "This build cannot run on your system."
+    if [ "${1:-}" != --local ]; then
+        uid=$(id -u)
+        if [ "$uid" = 0 ]; then
+            printf 'Built-in updates are unavailable for root. Install as your regular user to enable them.\n'
+        elif [ -z "$(find "$bin/." -prune -user "$uid" ! -perm -020 ! -perm -002 -print)" ]; then
+            printf 'Built-in updates are unavailable. Use a directory you own where only you have write access.\n'
+        else
+            # Keep the installed release valid if the final rename fails.
+            if [ -f "$receipt" ] && [ -f "$dest" ]; then
+                previous=$(checksum "$dest")
+                if [ "$previous" != "$expected" ]; then
+                    awk -v hash="$previous" '$3 == hash { print; exit }' "$receipt" > "$tmp/receipt"
+                fi
+            fi
+            printf '%s %s\n' "$version" "$expected" >> "$tmp/receipt"
+            chmod 600 "$tmp/receipt"
+        fi
+    fi
+    if [ -f "$tmp/receipt" ]; then
+        mv -f "$tmp/receipt" "$receipt"
+    else
+        # A local or shared install must never inherit self-update permission.
+        rm -f "$receipt"
+    fi
     mv -f "$tmp/diurnal" "$dest"
     printf 'Installed %s at %s\n' "$version" "$dest"
+    if [ -f "$receipt" ]; then
+        printf 'Automatic updates are on by default. Set auto_update = false in config.toml to disable them.\n'
+    fi
     if [ "$(command -v diurnal || true)" = "$dest" ]; then
         printf 'Run diurnal to start reading.\n'
     elif [ "$bin" = "${HOME:-}/.local/bin" ]; then

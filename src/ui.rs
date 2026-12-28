@@ -130,6 +130,7 @@ pub struct Controls {
     pub sidebar: Rect,
     pub timing: Option<f64>,
     pub notice: Option<&'static str>,
+    pub update_notice: Option<&'static str>,
     pub wrapped: Option<Wrapped>,
 }
 
@@ -198,6 +199,11 @@ pub fn render(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mu
         story(buf, area, state, pics, ui);
     }
     if matches!(state.view, View::List | View::Tree) {
+        // Keep a completed update pending while a story or dialog hides
+        // the status line. The key that closes it clears ordinary notices.
+        if state.prompt.is_none() && ui.update_notice.is_some() {
+            ui.notice = ui.update_notice.take();
+        }
         let error = state.sections[state.section].error.as_deref();
         let status = ui.notice.or(error).unwrap_or(&state.status);
         let mut top = if main.width == 0 {
@@ -205,7 +211,7 @@ pub fn render(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mu
         } else {
             line(main, 0)
         };
-        if ui.timing.is_some() {
+        if ui.timing.is_some() && ui.notice.is_none() {
             top.width = (area.width / 2).saturating_sub(14 + top.x);
         }
         let color = if ui.notice.is_some() {
@@ -343,7 +349,9 @@ pub fn render(buf: &mut Buffer, state: &mut Reader, pics: &mut Pictures, ui: &mu
         let cursor = if matches!(kind, 'i' | 'e') { "▏" } else { "" };
         label(buf, bottom, &format!("{prompt}{tail}{cursor}"), INK);
     }
-    if let Some(ms) = ui.timing {
+    if let Some(ms) = ui.timing
+        && (state.view == View::Reading || ui.notice.is_none())
+    {
         let mode = if ui.config.images {
             pics.mode()
         } else {
@@ -387,6 +395,7 @@ fn shortcuts(buf: &mut Buffer, state: &mut Reader, ui: &mut Controls) {
             ("m", "Mark section read"),
             ("J/K  ⇧↑↓", "Move feed or folder"),
             ("r", "Refresh feeds"),
+            ("F5", "Update Diurnal"),
             ("Home/End", "First / last"),
             ("PgUp/Dn", "Jump eight rows"),
             ("F2", "Image mode & timing"),

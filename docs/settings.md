@@ -5,6 +5,7 @@ On first interactive launch, Diurnal contacts the five [starter feeds](../starte
 Diurnal creates [config.toml](../config.example.toml) on the first interactive launch. It lives in `~/.config/diurnal/` by default. Edit it and restart the reader. All settings are optional.
 
 ```toml
+auto_update = true
 unread_only = false
 saved_reminder = 200
 preview_lines = 10
@@ -12,6 +13,7 @@ images = true
 animate_gifs = true
 ```
 
+- Set `auto_update = false` to disable automatic checks and downloads. You can still press **F5** while browsing or run `diurnal update`. [Built-in updates](install.md#update-or-remove) apply to release installer copies.
 - `unread_only` starts your feeds with the unread filter enabled when set to `true`. [Saved](guide.md#save-for-later) starts with all stories.
 - `saved_reminder` sets how many stories trigger a reminder inside Saved. Set it to `500` to wait until 500 stories or `0` to turn it off. The reminder never blocks a save or deletes a story.
 - Set `images = false` to read without pictures, feed icons or image requests.
@@ -63,6 +65,8 @@ Close older versions of Diurnal before using Saved. Versions without this featur
 Images expire after seven days. When the cache exceeds 256 MiB, Diurnal removes the oldest images first.
 
 ## Network and privacy
+
+With automatic updates enabled, release installer copies contact GitHub up to once a day while the reader is open and download newer releases from GitHub’s asset servers. Running `--refresh-only` or exporting OPML never triggers an update.
 
 Diurnal contacts feed publishers during refresh. **Read more** requests the linked page from the publisher. Pressing **b** sends the URL to your browser, which uses its own network settings.
 
